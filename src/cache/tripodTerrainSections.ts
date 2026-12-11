@@ -37,6 +37,12 @@ import { localDemExactBearingBatchLimit } from "../../server/localDemProfileLimi
  */
 export type TerrainSectionSource = "device" | "precomputed" | "exact";
 
+export type TerrainSectionLookupResult = {
+  source: TerrainSectionSource;
+  lookup: TerrainSectionLookup;
+  complete: boolean;
+};
+
 /** 通信・保存領域を読まずに判定できる「この地点で使える見込みの取得元」。優先順。 */
 export function terrainSectionSourcesFor(
   subject: Pick<GroundPoint, "latitude" | "longitude">
@@ -177,7 +183,9 @@ export async function loadInteractiveTerrainWindow(
             ? point.height - usedGeoid + exactGeoid
             : Number.NaN;
         });
-        if (usable.every(Number.isFinite)) {
+        // 取得できない標高はそのまま欠落として残し、交点計算が欠落をまたがないようにする。
+        if (usable.some((height, index) => index > 0 &&
+          Number.isFinite(height) && Number.isFinite(usable[index - 1]))) {
           sections.set(exactBearingKey(bearing), { distancesMeters: distances, ellipsoidalHeightsMeters: usable });
         }
       }));
@@ -188,14 +196,22 @@ export async function loadInteractiveTerrainWindow(
   return sections.size > 0 ? (bearing) => sections.get(exactBearingKey(bearing)) ?? null : null;
 }
 
-async function loadExactSections(
-  subject: GroundPoint,
-  lensCenterHeightMeters: number,
-  maxDistanceMeters: number,
-  bearings: readonly number[],
-  revision: string,
-  signal: AbortSignal | undefined
-): Promise<TerrainSectionLookup | null> {
+type LoadTerrainSectionsInput = {
+  subject: GroundPoint;
+  lensCenterHeightMeters: number;
+  maxDistanceMeters: number;
+  bearings: readonly number[];
+  revision: string;
+  signal?: AbortSignal;
+  allowPartial?: boolean;
+  onProgress?: (result: TerrainSectionLookupResult) => void;
+};
+
+const PROGRESSIVE_EXACT_BATCH_TIMEOUT_MS = 12_000;
+const PROGRESSIVE_EXACT_MAX_CONSECUTIVE_MISSES = 2;
+
+async function loadExactSections(input: LoadTerrainSectionsInput): Promise<TerrainSectionLookupResult | null> {
+  const { subject, lensCenterHeightMeters, maxDistanceMeters, bearings, revision, signal, allowPartial, onProgress } = input;
   const key = `${idFor(subject)}|${maxDistanceMeters}|${revision}`;
   if (exactCache?.key !== key) exactCache = { key, sections: new Map() };
   const cache = exactCache;
@@ -203,37 +219,65 @@ async function loadExactSections(
   const missing = normalizedBearings.filter((bearing) => !cache.sections.has(bearing));
   const preferredBatchSize = localDemExactBearingBatchLimit(maxDistanceMeters, true);
   const safeBatchSize = localDemExactBearingBatchLimit(maxDistanceMeters, false);
+  // 最初の断面を早く表示するため、途中表示時は一度の取得を小さくする。
+  const batchSize = allowPartial ? Math.min(preferredBatchSize, safeBatchSize * 2) : preferredBatchSize;
   const queue: number[][] = [];
-  for (let start = 0; start < missing.length; start += preferredBatchSize) {
-    queue.push(missing.slice(start, start + preferredBatchSize));
+  for (let start = 0; start < missing.length; start += batchSize) {
+    queue.push(missing.slice(start, start + batchSize));
   }
 
+  const snapshot = (): TerrainSectionLookupResult | null => {
+    const sections = new Map<number, TerrainSection>();
+    for (const bearing of normalizedBearings) {
+      const section = cache.sections.get(bearing);
+      if (section) sections.set(bearing, section);
+    }
+    return sections.size > 0 ? {
+      source: "exact",
+      lookup: (bearing) => sections.get(exactBearingKey(bearing)) ?? null,
+      complete: sections.size === normalizedBearings.length,
+    } : null;
+  };
+
+  const cached = allowPartial && onProgress ? snapshot() : null;
+  if (cached && !signal?.aborted) onProgress?.(cached);
+  let consecutiveMisses = 0;
   while (queue.length > 0) {
     if (signal?.aborted) return null;
     const batch = queue.shift()!;
-    const response = await fetchBearingProfileBatch({
+    const unresolved = batch.filter((bearing) => !cache.sections.has(bearing));
+    if (unresolved.length === 0) continue;
+    const request = {
       subjectPoint: subject,
       cameraSettings: { lensCenterHeightMeters },
-      bearings: batch,
+      bearings: unresolved,
       maxDistanceMeters,
-    }, signal);
-    if (!response || response.failedBearings.length > 0 || response.profiles.length !== batch.length) {
-      if (batch.length > safeBatchSize) {
-        const split: number[][] = [];
-        for (let start = 0; start < batch.length; start += safeBatchSize) {
-          split.push(batch.slice(start, start + safeBatchSize));
-        }
-        queue.unshift(...split);
+    };
+    const response = allowPartial
+      ? await withAbortableTimeout(
+          (requestSignal) => fetchBearingProfileBatch(request, requestSignal),
+          PROGRESSIVE_EXACT_BATCH_TIMEOUT_MS, "地形断面が応答しませんでした", signal
+        ).catch(() => null)
+      : await fetchBearingProfileBatch(request, signal);
+    if (signal?.aborted) return null;
+
+    const batchKeys = new Set(unresolved);
+    const seen = new Set(response?.failedBearings.map(({ bearingDegrees }) => exactBearingKey(bearingDegrees)));
+    const completed = new Map<number, TerrainSection>();
+    for (const profile of response?.profiles ?? []) {
+      if (!profile || !Number.isFinite(profile.bearingDegrees)) continue;
+      const profileKey = exactBearingKey(profile.bearingDegrees);
+      if (!batchKeys.has(profileKey)) continue;
+      if (seen.has(profileKey)) {
+        completed.delete(profileKey);
         continue;
       }
-      return null;
-    }
-    const batchKeys = new Set(batch);
-    const completed = new Map<number, TerrainSection>();
-    for (const profile of response.profiles) {
-      if (!profile.points || profile.points.length < 2) return null;
-      const profileKey = exactBearingKey(profile.bearingDegrees);
-      if (!batchKeys.has(profileKey) || completed.has(profileKey)) return null;
+      seen.add(profileKey);
+      if (!Array.isArray(profile.points) || profile.points.length < 2 || profile.points.some((point, index) =>
+        !point || !Number.isFinite(point.distanceMeters) || point.distanceMeters < 0 ||
+        !Number.isFinite(point.ellipsoidalHeightMeters) ||
+        (index > 0 && point.distanceMeters <= profile.points[index - 1]?.distanceMeters)
+      )) continue;
       const distancesMeters = new Float64Array(profile.points.length);
       const ellipsoidalHeightsMeters = new Float64Array(profile.points.length);
       profile.points.forEach((point, index) => {
@@ -242,26 +286,40 @@ async function loadExactSections(
       });
       completed.set(profileKey, { distancesMeters, ellipsoidalHeightsMeters });
     }
-    if (batch.some((bearing) => !completed.has(bearing))) return null;
     for (const [bearing, section] of completed) cache.sections.set(bearing, section);
+    if (allowPartial && onProgress && completed.size > 0) {
+      const available = snapshot();
+      if (available) onProgress(available);
+    }
+
+    const stillMissing = unresolved.filter((bearing) => !cache.sections.has(bearing));
+    if (stillMissing.length > 0) {
+      if (unresolved.length > safeBatchSize) {
+        const split: number[][] = [];
+        for (let start = 0; start < stillMissing.length; start += safeBatchSize) {
+          split.push(stillMissing.slice(start, start + safeBatchSize));
+        }
+        queue.unshift(...split);
+      } else if (!allowPartial) {
+        return null;
+      }
+    }
+    consecutiveMisses = response ? 0 : consecutiveMisses + 1;
+    // 応答がない場合は小さくしてからも失敗した時点で、残りを一律に再要求しない。
+    if (allowPartial && unresolved.length <= safeBatchSize &&
+      consecutiveMisses >= PROGRESSIVE_EXACT_MAX_CONSECUTIVE_MISSES) break;
   }
-  if (normalizedBearings.some((bearing) => !cache.sections.has(bearing))) return null;
-  return (bearing) => cache.sections.get(exactBearingKey(bearing)) ?? null;
+  const result = snapshot();
+  return result && (result.complete || allowPartial) ? result : null;
 }
 
 /**
- * 必要な方位の断面をすべて揃えて返す。揃わなければnull。
+ * 既定では必要な方位の断面がすべて揃ってから返す。
+ * allowPartial は小数方位の確かな断面だけを途中表示に使う呼び出し向け。
  * revision はダウンロード済みデータの状態を表す文字列。ダウンロードの完了・更新・削除で
  * 変わる値を渡すと、端末から読み直す。
  */
-export async function loadTerrainSectionLookup(input: {
-  subject: GroundPoint;
-  lensCenterHeightMeters: number;
-  maxDistanceMeters: number;
-  bearings: readonly number[];
-  revision: string;
-  signal?: AbortSignal;
-}): Promise<{ source: TerrainSectionSource; lookup: TerrainSectionLookup } | null> {
+export async function loadTerrainSectionLookup(input: LoadTerrainSectionsInput): Promise<TerrainSectionLookupResult | null> {
   if (input.bearings.length === 0) return null;
   // 小数方位は1度保存データへ丸めない。exactが得られない場合は誤った赤線を
   // 出さずnullにして、候補点との不一致を見せない。
@@ -271,21 +329,17 @@ export async function loadTerrainSectionLookup(input: {
     : terrainSectionSourcesFor(input.subject);
   for (const source of sources) {
     if (input.signal?.aborted) return null;
-    const lookup = source === "exact"
-      ? await loadExactSections(
-          input.subject,
-          input.lensCenterHeightMeters,
-          input.maxDistanceMeters,
-          input.bearings,
-          input.revision,
-          input.signal
-        )
-      : source === "device"
+    if (source === "exact") {
+      const result = await loadExactSections(input);
+      if (result) return result;
+      continue;
+    }
+    const lookup = source === "device"
       ? await loadDeviceSections(
           input.subject, input.lensCenterHeightMeters, input.bearings, input.revision, input.signal
         )
       : await loadPrecomputedSections(input.subject, input.bearings, input.signal);
-    if (lookup) return { source, lookup };
+    if (lookup) return { source, lookup, complete: true };
   }
   return null;
 }

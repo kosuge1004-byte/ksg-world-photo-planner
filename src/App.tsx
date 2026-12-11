@@ -147,9 +147,12 @@ import {
   confirmTerrainRiseSetArc,
   farthestTripodCandidatesByBody,
   requiredTerrainBearings,
-  selectTripodCandidateRiseSetArc,
+  terrainSectionBearing,
   terrainArcWindow,
+  type TerrainSection,
+  type TerrainSectionLookup,
 } from "./cesium/tripodCandidateTerrainArc";
+import { buildDisplayedTripodCandidateArcs } from "./cesium/tripodCandidateArcDisplay";
 import {
   loadInteractiveTerrainWindow,
   loadTerrainSectionLookup,
@@ -160,8 +163,10 @@ import {
   deleteProjectTerrainArcSnapshot,
   loadProjectTerrainArcSnapshot,
   projectTerrainArcContextKey,
+  restoreProjectTerrainArcProfiles,
   restoreProjectTerrainArcs,
   saveProjectTerrainArcSnapshot,
+  type ProjectTerrainArcProfiles,
   type ProjectTerrainArcSnapshot,
 } from "./cache/projectTerrainArcCache";
 import {
@@ -2225,7 +2230,6 @@ function App() {
   // 被写体の位置が変わった時だけ決め直す。
   const frozenArcReferenceRef = useRef<{ key: string; heights: number[] } | null>(null);
   const tripodCandidateArcReferenceGroundHeights = useMemo(() => {
-    if (!subjectGroundSettled) return null;
     if (frozenArcReferenceRef.current?.key === subjectGroundKey) {
       return frozenArcReferenceRef.current.heights;
     }
@@ -2237,7 +2241,7 @@ function App() {
     // 正しい楕円体地表高が1つも無い場合は、誤った高さで線を作らない。
     // 後から地表解決または三脚配置が完了すると、このmemoが再評価される。
     if (heights.length === 0) return null;
-    frozenArcReferenceRef.current = { key: subjectGroundKey, heights };
+    if (subjectGroundSettled) frozenArcReferenceRef.current = { key: subjectGroundKey, heights };
     return heights;
   }, [
     subjectGroundSettled,
@@ -2306,6 +2310,7 @@ function App() {
         maxDistanceMeters,
         refractionWeather: previewRefractionWeather,
         pass: arcPassFor(id),
+        sampleMinutes: 2,
         referenceGroundEllipsoidalHeightMeters: tripodCandidateArcReferenceGroundHeights,
       });
       return arc ? [arc] : [];
@@ -2323,13 +2328,7 @@ function App() {
     arcPassFor,
   ]);
 
-  // 2026-10-08: 標高を加味した三脚候補線。
-  // 地形の断面（1度刻みの方位ごと）が手元にある地点では、時刻ごとに視線と実際の地形の
-  // 交点を求めて線にする。対象は次の2つで、どちらも新しい地形の計算・取得は起こさない。
-  //   - ダウンロード済みの地点（端末に保存した断面を読む）
-  //   - 内蔵スポットで未ダウンロードの地点（配信済みの計算済みファイルを取得する）
-  // それ以外の地点は目安の線を出し、ダウンロードが完了した時点で自動的に切り替わる
-  // （terrainSectionRevision が変わり、下のeffectが走り直す）。
+  // 断面から計算した交点を先行表示し、精密探索で確認した区間を実線にする。
   const subjectIdForTerrain = subjectPoint ? idFor(subjectPoint) : "";
   const terrainSectionRevision = useMemo(() => {
     const record = downloadedSpotData.find((item) => item.subjectId === subjectIdForTerrain);
@@ -2387,15 +2386,16 @@ function App() {
   terrainArcFocusRef.current = selectedDate.getTime();
   const foregroundTripodStatusRef = useRef(tripodCandidateCalculationStatus);
   foregroundTripodStatusRef.current = tripodCandidateCalculationStatus;
-  const directArcWindowAttemptRef = useRef<string | null>(null);
   const verifiedArcPointsRef = useRef<{
     contextKey: string;
     byBody: Map<RiseSetCandidateBodyId, Map<number, TripodCandidate>>;
+    directSections: Map<number, TerrainSection>;
   } | null>(null);
   type TerrainArcCalculationResult = {
     request: NonNullable<typeof terrainArcRequest>;
     arcs: Partial<Record<RiseSetCandidateBodyId, TripodCandidateRiseSetArc>>;
     previews: Partial<Record<RiseSetCandidateBodyId, TripodCandidateRiseSetArc>>;
+    profiles: ProjectTerrainArcProfiles;
     completed: Partial<Record<RiseSetCandidateBodyId, true>>;
   };
   const [terrainArcResult, setTerrainArcResult] = useState<TerrainArcCalculationResult | null>(null);
@@ -2406,7 +2406,7 @@ function App() {
     attempt: number;
   }>({ request: null, attempt: 0 });
 
-  // プリセットと一緒に保存した確定線は、現在の計算条件と完全一致する
+  // プリセットと一緒に保存した候補線は、現在の計算条件と完全一致する
   // 場合だけ復元する。このeffectを新規計算effectより先に置くことで、
   // terrainArcResultRefが復元値を先に参照でき、同じ小数方位をEドライブへ再要求しない。
   useEffect(() => {
@@ -2417,12 +2417,21 @@ function App() {
       loadedProjectTerrainArc.snapshot,
       terrainArcProjectContextKey
     ).filter((arc) => terrainArcRequest.ids.includes(arc.id));
-    if (restoredArcs.length === 0) return;
+    const storedProfiles = restoreProjectTerrainArcProfiles(loadedProjectTerrainArc.snapshot, terrainArcProjectContextKey);
+    const restoredProfiles = Object.fromEntries(terrainArcRequest.ids.flatMap((id) => {
+      const profile = storedProfiles[id];
+      return profile ? [[id, profile]] : [];
+    })) as ProjectTerrainArcProfiles;
+    if (restoredArcs.length === 0 && Object.keys(restoredProfiles).length === 0) return;
+    const current = terrainArcResultRef.current;
+    const existing = current && projectTerrainArcContextKey(current.request) === terrainArcProjectContextKey ? current : null;
+    const restoredCompleted = Object.fromEntries(restoredArcs.filter((arc) => restoredProfiles[arc.id]).map((arc) => [arc.id, true]));
     const restored: TerrainArcCalculationResult = {
       request: terrainArcRequest,
-      arcs: Object.fromEntries(restoredArcs.map((arc) => [arc.id, arc])),
-      previews: {},
-      completed: Object.fromEntries(restoredArcs.map((arc) => [arc.id, true])),
+      arcs: { ...Object.fromEntries(restoredArcs.map((arc) => [arc.id, arc])), ...existing?.arcs },
+      previews: { ...existing?.previews },
+      profiles: { ...existing?.profiles, ...restoredProfiles },
+      completed: { ...restoredCompleted, ...existing?.completed },
     };
     terrainArcResultRef.current = restored;
     setTerrainArcResult(restored);
@@ -2442,9 +2451,9 @@ function App() {
       const previous = terrainArcResultRef.current;
       const contextKey = projectTerrainArcContextKey(request);
       if (verifiedArcPointsRef.current?.contextKey !== contextKey) {
-        verifiedArcPointsRef.current = { contextKey, byBody: new Map() };
+        verifiedArcPointsRef.current = { contextKey, byBody: new Map(), directSections: new Map() };
       }
-      const verifiedByBody = verifiedArcPointsRef.current.byBody;
+      const { byBody: verifiedByBody, directSections } = verifiedArcPointsRef.current;
       const reusable = previous !== null &&
         previous.request.subject === request.subject &&
         previous.request.dayStart === request.dayStart &&
@@ -2461,6 +2470,7 @@ function App() {
         ? { ...previous.arcs }
         : {};
       const previews = reusable && previous ? { ...previous.previews } : {};
+      const profiles = reusable && previous ? { ...previous.profiles } : {};
       const completed: Partial<Record<RiseSetCandidateBodyId, true>> = reusable && previous
         ? { ...previous.completed }
         : {};
@@ -2470,6 +2480,7 @@ function App() {
           request,
           arcs: { ...arcs },
           previews: { ...previews },
+          profiles: { ...profiles },
           completed: { ...completed },
         };
         terrainArcResultRef.current = result;
@@ -2514,83 +2525,114 @@ function App() {
             maxDistanceMeters: request.maxDistanceMeters,
             revision: request.revision,
           };
+          const focusTime = terrainArcFocusRef.current;
+          const windowTimeline = terrainArcWindow(timeline, focusTime);
+          const windowBearings = requiredTerrainBearings(windowTimeline);
+          const bearings = [...new Set([...windowBearings, ...requiredTerrainBearings(timeline)])];
+          // 2分間隔の本線を残し、選択した分だけを追加して精密候補点と照合する。
+          const selectedSample = windowTimeline.model.samples.find((sample) => sample.timestampMilliseconds === focusTime);
+          const samples = timeline.model.samples.some((sample) => sample.timestampMilliseconds === focusTime) || !selectedSample
+            ? timeline.model.samples
+            : [...timeline.model.samples, selectedSample].sort((a, b) => a.timestampMilliseconds - b.timestampMilliseconds);
+          const displayTimeline = { ...timeline, model: { ...timeline.model, samples } };
           const cached = verifiedByBody.get(id) ?? new Map<number, TripodCandidate>();
           verifiedByBody.set(id, cached);
-          const verifyOptions = {
-            selectedTime: terrainArcFocusRef.current,
-            cached,
-            signal: controller.signal,
-            resolveWeather: resolveTripodCandidateRefractionWeather,
-          };
-          if (id === request.priorityId) {
-            const windowTimeline = terrainArcWindow(timeline, terrainArcFocusRef.current);
-            const samples = windowTimeline.model.samples;
-            const firstTime = samples[0].timestampMilliseconds;
-            const lastTime = samples[samples.length - 1].timestampMilliseconds;
-            const windowKey = `${projectTerrainArcContextKey(request)}|${id}|${firstTime}|${lastTime}`;
-            const priorSamples = previews[id]?.model?.samples;
-            if (priorSamples?.[0]?.timestampMilliseconds !== firstTime ||
-              priorSamples?.at(-1)?.timestampMilliseconds !== lastTime) {
-              const bearings = requiredTerrainBearings(windowTimeline);
-              const near = await withAbortableTimeout(
-                (signal) => loadTerrainSectionLookup({ ...sectionRequest, bearings, signal }),
-                4_000, "選択時刻付近の地形断面が応答しませんでした", controller.signal
-              ).catch(() => null);
-              if (controller.signal.aborted) return;
-              let lookup = near?.lookup;
-              if (!lookup && directArcWindowAttemptRef.current !== windowKey) {
-                directArcWindowAttemptRef.current = windowKey;
-                lookup = await loadInteractiveTerrainWindow(
-                  request.subject, request.maxDistanceMeters, bearings, controller.signal
-                ) ?? undefined;
-              }
-              if (controller.signal.aborted) return;
-              if (lookup) {
-                const seedArc = await buildTerrainRiseSetArc(windowTimeline, lookup, {
-                  signal: controller.signal, allowMissingSections: true,
-                });
-                const previewOptions = near ? verifyOptions : { ...verifyOptions, cached: new Map<number, TripodCandidate>() };
-                const preview = seedArc ? (await confirmTerrainRiseSetArc(seedArc, previewOptions)).arc : null;
-                if (controller.signal.aborted) return;
-                if (preview) {
-                  previews[id] = preview;
-                  publish();
+          let exactLookup: TerrainSectionLookup | undefined;
+          let profileRevision = 0;
+          const displayLookup = (bearing: number) => exactLookup?.(bearing) ?? directSections.get(bearing) ?? null;
+          const updateProfile = async () => {
+            const revision = ++profileRevision;
+            const available = new Map<number, TerrainSection>();
+            const coveredTimes = new Set<number>();
+            for (const sample of samples) {
+              if (sample.rayAltitudeDegrees <= 0) continue;
+              const bearing = terrainSectionBearing(sample.azimuthDegrees);
+              const section = displayLookup(bearing);
+              if (section) {
+                available.set(bearing, section);
+                if (Array.prototype.every.call(section.ellipsoidalHeightsMeters, Number.isFinite)) {
+                  coveredTimes.add(sample.timestampMilliseconds);
                 }
               }
             }
-          }
-          let sections: Awaited<ReturnType<typeof loadTerrainSectionLookup>> = null;
-          for (let attempt = 0; attempt < 3 && !sections; attempt += 1) {
-            sections = await loadTerrainSectionLookup({
-              ...sectionRequest,
-              bearings: requiredTerrainBearings(timeline),
+            const arc = await buildTerrainRiseSetArc(displayTimeline, (bearing) => available.get(bearing) ?? null, {
               signal: controller.signal,
+              allowMissingSections: true,
+              allowRangeLimitPoints: false,
             });
-            if (!sections && attempt < 2) {
-              await new Promise<void>((resolve) => window.setTimeout(resolve, 250 * (attempt + 1)));
+            if (!controller.signal.aborted && revision === profileRevision) {
+              profiles[id] = { arc: arc ? { ...arc, kind: "profile" } : null, coveredTimes };
+              publish();
             }
-          }
+            return arc;
+          };
+          let directWork: Promise<void> | undefined;
+          const startDirect = () => {
+            if (directWork || controller.signal.aborted || id !== request.priorityId) return;
+            const missing = windowBearings.filter((bearing) => !displayLookup(bearing));
+            if (missing.length === 0) return;
+            directWork = (async () => {
+              const lookup = await loadInteractiveTerrainWindow(
+                request.subject, request.maxDistanceMeters, missing, controller.signal
+              );
+              if (!lookup || controller.signal.aborted) return;
+              for (const bearing of missing) {
+                const section = lookup(bearing);
+                if (section) directSections.set(bearing, section);
+              }
+              await updateProfile();
+            })().catch((error: unknown) => {
+              if (!controller.signal.aborted) console.warn("選択時刻付近の候補線を更新できませんでした", error);
+            });
+          };
+          const directTimer = window.setTimeout(startDirect, 3_000);
+          const sections = await withAbortableTimeout(
+            (signal) => loadTerrainSectionLookup({
+              ...sectionRequest,
+              bearings,
+              signal,
+              allowPartial: true,
+              onProgress: (progress) => {
+                if (controller.signal.aborted) return;
+                exactLookup = progress.lookup;
+                void updateProfile().catch((error: unknown) => {
+                  if (!controller.signal.aborted) console.warn("地形断面の候補線を更新できませんでした", error);
+                });
+              },
+            }),
+            30_000, "候補線用の地形断面が応答しませんでした", controller.signal
+          ).catch(() => null).finally(() => window.clearTimeout(directTimer));
           if (controller.signal.aborted) return;
-          if (!sections) {
-            needsRetry = true;
-            continue;
-          }
-          const seedArc = await buildTerrainRiseSetArc(timeline, sections.lookup, { signal: controller.signal });
+          if (sections) exactLookup = sections.lookup;
+          if (!sections?.complete) startDirect();
+          await directWork;
+          if (controller.signal.aborted) return;
+          const seedArc = await updateProfile();
+          if (controller.signal.aborted) return;
+          const resolvedPoints = sections?.complete ? cached : new Map<number, TripodCandidate>();
           const verified = seedArc ? await confirmTerrainRiseSetArc(seedArc, {
-            ...verifyOptions,
-            onProgress: id === request.priorityId ? (confirmed) => {
+            selectedTime: focusTime,
+            cached: resolvedPoints,
+            signal: controller.signal,
+            resolveWeather: resolveTripodCandidateRefractionWeather,
+            onProgress: (confirmed) => {
               previews[id] = confirmed;
               publish();
-            } : undefined,
+            },
           }) : { arc: null, complete: true };
           if (controller.signal.aborted) return;
-          if (!verified.complete) {
+          if (verified.arc) previews[id] = verified.arc;
+          if (!sections?.complete || !verified.complete) {
             needsRetry = true;
+            publish();
             continue;
           }
           const arc = verified.arc;
-          if (arc) arcs[id] = arc;
-          delete previews[id];
+          // 断面由来の線と精密確認できた区間を両方保存する。
+          if (arc) {
+            arcs[id] = arc;
+            delete previews[id];
+          }
           completed[id] = true;
           publish();
         } catch (error) {
@@ -2625,11 +2667,22 @@ function App() {
     };
   }, [terrainArcRequest, terrainArcRetrySequence, resolveTripodCandidateRefractionWeather]);
 
-  // プリセットを開いた後に確定線が完成した場合も自動保存する。
-  // これにより旧プリセットは破壊的移行なしで、1回完成後から高速復元できる。
+  const terrainArcSnapshot = useMemo(() => {
+    if (!terrainArcProjectContextKey || !terrainArcResult ||
+      projectTerrainArcContextKey(terrainArcResult.request) !== terrainArcProjectContextKey) return null;
+    const exactArcs = Object.values(terrainArcResult.arcs).filter(
+      (arc): arc is TripodCandidateRiseSetArc => arc?.kind === "terrain"
+    );
+    const profiles = Object.fromEntries(terrainArcResult.request.ids.flatMap((id) => {
+      const profile = terrainArcResult.profiles[id];
+      return terrainArcResult.completed[id] && profile ? [[id, profile]] : [];
+    })) as ProjectTerrainArcProfiles;
+    return createProjectTerrainArcSnapshot(terrainArcProjectContextKey, exactArcs, profiles);
+  }, [terrainArcProjectContextKey, terrainArcResult]);
+
+  // プリセットを開いた後に両方の候補線が揃った場合も自動保存する。
   useEffect(() => {
-    if (!activePlannerProjectId || !terrainArcRequest || !terrainArcProjectContextKey ||
-      !terrainArcResult) return;
+    if (!activePlannerProjectId || !terrainArcRequest || !terrainArcSnapshot) return;
     const activeProject = projects.find((project) => project.id === activePlannerProjectId);
     if (!activeProject ||
       activeProject.shootingDateTimeLocal !== dateTimeLocal ||
@@ -2637,16 +2690,8 @@ function App() {
       activeProject.cameraSettings.lensCenterHeightMeters !== cameraSettings.lensCenterHeightMeters ||
       Math.abs(activeProject.subject.latitude - terrainArcRequest.subject.latitude) > 1e-10 ||
       Math.abs(activeProject.subject.longitude - terrainArcRequest.subject.longitude) > 1e-10) return;
-    const resultContextKey = projectTerrainArcContextKey(terrainArcResult.request);
-    if (resultContextKey !== terrainArcProjectContextKey) return;
-    const exactArcs = Object.values(terrainArcResult.arcs).filter(
-      (arc): arc is TripodCandidateRiseSetArc => arc?.kind === "terrain"
-    );
-    const snapshot = createProjectTerrainArcSnapshot(terrainArcProjectContextKey, exactArcs);
-    if (!snapshot) return;
-    const signature = `${snapshot.contextKey}|${snapshot.arcs.map((arc) =>
-      `${arc.id}:${arc.segments.reduce((sum, segment) => sum + segment.length, 0)}:${arc.setAtMilliseconds}`
-    ).sort().join("|")}`;
+    const snapshot = terrainArcSnapshot;
+    const signature = JSON.stringify([snapshot.contextKey, snapshot.arcs, snapshot.profiles]);
     if (savedProjectTerrainArcSignaturesRef.current.get(activePlannerProjectId) === signature) return;
     savedProjectTerrainArcSignaturesRef.current.set(activePlannerProjectId, signature);
     void saveProjectTerrainArcSnapshot(activePlannerProjectId, snapshot).catch((error: unknown) => {
@@ -2655,8 +2700,7 @@ function App() {
   }, [
     activePlannerProjectId,
     terrainArcRequest,
-    terrainArcProjectContextKey,
-    terrainArcResult,
+    terrainArcSnapshot,
     projects,
     dateTimeLocal,
     timeZone,
@@ -2696,12 +2740,11 @@ function App() {
     };
   }, [tripodSearchLines, mapDisplayMode, mapReady]);
 
-  // 正確な地形線を優先。前後の線へ接続できない確定点は独立した赤点にする。
+  // 地形断面から計算した線を残し、精密確認した区間は別の実線として重ねる。
   const tripodCandidateRiseSetArcs = useMemo(() => {
     if (!terrainArcRequest) return [];
     const result = terrainArcResult;
-    // 計算し直している間（気象データの更新など、線の位置がほぼ変わらない再計算）は、
-    // 同じ被写体・同じ日の直前の線を出したままにして、線が一瞬消えるのを避ける。
+    // 同じ条件で再試行している間も、それまでに求めた線を利用する。
     const sameLine = result !== null && (result.request === terrainArcRequest || (
       result.request.subject === terrainArcRequest.subject &&
       result.request.dayStart === terrainArcRequest.dayStart &&
@@ -2723,17 +2766,28 @@ function App() {
     );
     return terrainArcRequest.ids.flatMap((id) => {
       if (!celestialVisibility[id]) return [];
-      const hasConfirmedCandidate = displayedTripodCandidates.some((candidate) =>
-        candidate.id === id && candidate.solutionType !== "preliminary" &&
-        candidate.solutionType !== "direction-only"
-      );
-      const arc = selectTripodCandidateRiseSetArc(
-        terrainArcRequest.expectsTerrain && sameLine ? result.arcs[id] ?? result.previews[id] : undefined,
-        hasConfirmedCandidate ? undefined : fallbackArcs.get(id),
-        exactCandidates.get(id),
-        selectedDate.getTime()
-      );
-      return arc ? [arc] : [];
+      const progress = terrainArcRequest.expectsTerrain && sameLine ? result : null;
+      const profile = progress?.profiles[id];
+      const candidate = exactCandidates.get(id);
+      let guideArc = fallbackArcs.get(id);
+      // 被写体直下の高さで交点が得られないときは、確定点の実際の地表高を目安に使う。
+      if (!guideArc && candidate?.solutionType === "aligned") {
+        guideArc = buildTripodCandidateRiseSetArc({
+          ...terrainArcRequest,
+          id,
+          pass: terrainArcRequest.passes[id] ?? "day",
+          sampleMinutes: 2,
+          referenceGroundEllipsoidalHeightMeters: ellipsoidalHeightMeters(candidate),
+        }) ?? undefined;
+      }
+      return buildDisplayedTripodCandidateArcs({
+        terrainArc: progress?.arcs[id] ?? progress?.previews[id],
+        profileArc: profile?.arc ?? undefined,
+        profileCoveredTimes: profile?.coveredTimes,
+        guideArc,
+        candidate,
+        timestampMilliseconds: selectedDate.getTime(),
+      });
     });
   }, [
     terrainArcRequest,
@@ -5698,15 +5752,7 @@ ${diagnosticMessage}
     };
     setProjects(upsertProject(project));
     setActivePlannerProjectId(project.id);
-    const snapshot = terrainArcProjectContextKey && terrainArcResult &&
-      projectTerrainArcContextKey(terrainArcResult.request) === terrainArcProjectContextKey
-      ? createProjectTerrainArcSnapshot(
-          terrainArcProjectContextKey,
-          Object.values(terrainArcResult.arcs).filter(
-            (arc): arc is TripodCandidateRiseSetArc => arc?.kind === "terrain"
-          )
-        )
-      : null;
+    const snapshot = terrainArcSnapshot;
     setLoadedProjectTerrainArc({ projectId: project.id, snapshot });
     if (snapshot) {
       void saveProjectTerrainArcSnapshot(project.id, snapshot).catch((error: unknown) => {

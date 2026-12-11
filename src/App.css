@@ -1069,7 +1069,7 @@ button { cursor: pointer; }
 .map-observer-center { fill: #25ec47; stroke: #06380d; stroke-width: 1.5; }
 .map-tripod-rise-set-arc {
   fill: none;
-  stroke: rgba(255, 42, 42, .98);
+  stroke: rgba(255, 105, 105, .98);
   stroke-width: .625;
   stroke-dasharray: 6 4;
   stroke-linecap: round;
@@ -1077,8 +1077,9 @@ button { cursor: pointer; }
   vector-effect: non-scaling-stroke;
   filter: drop-shadow(0 1px 1px #000);
 }
-/* 2026-10-08: 標高を加味した三脚候補線は実線（破線は地面を平らと仮定した目安の線）。 */
+/* 精密確認した区間は濃い赤の実線。重なる位置では破線の色も見える。 */
 .map-tripod-rise-set-arc.terrain {
+  stroke: rgba(255, 42, 42, .98);
   stroke-dasharray: none;
   stroke-width: 1;
 }

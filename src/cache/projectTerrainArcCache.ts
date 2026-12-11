@@ -10,7 +10,7 @@ import type {
 import { DEVICE_CACHE_POLICIES } from "./cachePolicies";
 import { deleteDeviceCache, getDeviceCache, setDeviceCache } from "./deviceCache";
 
-const SNAPSHOT_VERSION = 2;
+const SNAPSHOT_VERSION = 3;
 const BODY_IDS = new Set<RiseSetCandidateBodyId>(["sun", "moon", "milkyWay"]);
 
 export type ProjectTerrainArcContextInput = {
@@ -34,11 +34,19 @@ type StoredTerrainArc = {
   segments: TripodCandidateRiseSetArcPoint[][];
 };
 
+type StoredTerrainProfile = { arc: StoredTerrainArc; coveredTimes: number[] };
+
+export type ProjectTerrainArcProfiles = Partial<Record<RiseSetCandidateBodyId, {
+  arc: TripodCandidateRiseSetArc | null;
+  coveredTimes: ReadonlySet<number>;
+}>>;
+
 export type ProjectTerrainArcSnapshot = {
   version: typeof SNAPSHOT_VERSION;
   contextKey: string;
   savedAtIso: string;
   arcs: StoredTerrainArc[];
+  profiles: StoredTerrainProfile[];
 };
 
 /**
@@ -74,7 +82,11 @@ function finite(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
 }
 
-function validPoint(value: unknown, id: RiseSetCandidateBodyId): value is TripodCandidateRiseSetArcPoint {
+function validPoint(
+  value: unknown,
+  id: RiseSetCandidateBodyId,
+  solutionType: "aligned" | "preliminary"
+): value is TripodCandidateRiseSetArcPoint {
   if (typeof value !== "object" || value === null) return false;
   const point = value as Partial<TripodCandidateRiseSetArcPoint>;
   if (
@@ -86,10 +98,7 @@ function validPoint(value: unknown, id: RiseSetCandidateBodyId): value is Tripod
     !finite(point.distanceMeters) || point.distanceMeters < 0 ||
     !finite(point.timestampMilliseconds)
   ) return false;
-  if (point.solutionType !== undefined &&
-    point.solutionType !== "aligned" &&
-    point.solutionType !== "direction-only" &&
-    point.solutionType !== "preliminary") return false;
+  if (point.solutionType !== solutionType) return false;
   if (point.lineOfSightPossiblyObstructed !== undefined &&
     typeof point.lineOfSightPossiblyObstructed !== "boolean") return false;
   if (point.obstructionDistanceMeters !== undefined &&
@@ -104,49 +113,77 @@ function validSnapshot(value: unknown): value is ProjectTerrainArcSnapshot {
     snapshot.version !== SNAPSHOT_VERSION ||
     typeof snapshot.contextKey !== "string" || snapshot.contextKey.length === 0 ||
     typeof snapshot.savedAtIso !== "string" || Number.isNaN(Date.parse(snapshot.savedAtIso)) ||
-    !Array.isArray(snapshot.arcs) || snapshot.arcs.length === 0 || snapshot.arcs.length > 3
+    !Array.isArray(snapshot.arcs) || snapshot.arcs.length > 3 ||
+    !Array.isArray(snapshot.profiles) || snapshot.profiles.length > 3 ||
+    snapshot.arcs.length + snapshot.profiles.length === 0
   ) return false;
-  const seen = new Set<RiseSetCandidateBodyId>();
-  for (const valueArc of snapshot.arcs) {
-    if (typeof valueArc !== "object" || valueArc === null) return false;
-    const arc = valueArc as Partial<StoredTerrainArc>;
-    if (!BODY_IDS.has(arc.id as RiseSetCandidateBodyId) || seen.has(arc.id as RiseSetCandidateBodyId)) return false;
-    const id = arc.id as RiseSetCandidateBodyId;
-    seen.add(id);
-    if (!finite(arc.riseAtMilliseconds) || !finite(arc.setAtMilliseconds) ||
-      arc.setAtMilliseconds <= arc.riseAtMilliseconds ||
-      !Array.isArray(arc.segments) || arc.segments.length === 0 ||
-      arc.segments.some((segment) => !Array.isArray(segment) || segment.some((point) => !validPoint(point, id)))) {
-      return false;
-    }
-    if (!arc.segments.some((segment) => segment.length > 0)) return false;
-  }
-  return true;
+  const validArcs = (arcs: unknown[], solutionType: "aligned" | "preliminary"): boolean => {
+    const seen = new Set<RiseSetCandidateBodyId>();
+    return arcs.every((valueArc) => {
+      if (typeof valueArc !== "object" || valueArc === null) return false;
+      const arc = valueArc as Partial<StoredTerrainArc>;
+      if (!BODY_IDS.has(arc.id as RiseSetCandidateBodyId) || seen.has(arc.id as RiseSetCandidateBodyId)) return false;
+      const id = arc.id as RiseSetCandidateBodyId;
+      seen.add(id);
+      if (!finite(arc.riseAtMilliseconds) || !finite(arc.setAtMilliseconds) ||
+        arc.setAtMilliseconds <= arc.riseAtMilliseconds ||
+        !Array.isArray(arc.segments) || arc.segments.length === 0 ||
+        arc.segments.some((segment) => !Array.isArray(segment) || segment.some((point) => !validPoint(point, id, solutionType)))) {
+        return false;
+      }
+      return arc.segments.some((segment) => segment.length > 0);
+    });
+  };
+  return validArcs(snapshot.arcs, "aligned") &&
+    snapshot.profiles.every((profile) => !!profile && Array.isArray(profile.coveredTimes) &&
+      profile.coveredTimes.every(finite)) &&
+    validArcs(snapshot.profiles.map((profile) => profile.arc), "preliminary");
+}
+
+function storeArc(arc: TripodCandidateRiseSetArc): StoredTerrainArc | null {
+  if (!BODY_IDS.has(arc.id)) return null;
+  const segments = (arc.segments ?? [arc.points]).map((segment) => segment.map((point) => ({ ...point })));
+  if (!segments.some((segment) => segment.length > 0)) return null;
+  return {
+    id: arc.id,
+    riseAtMilliseconds: arc.riseAt.getTime(),
+    setAtMilliseconds: arc.setAt.getTime(),
+    segments,
+  };
 }
 
 export function createProjectTerrainArcSnapshot(
   contextKey: string,
-  arcs: readonly TripodCandidateRiseSetArc[]
+  arcs: readonly TripodCandidateRiseSetArc[],
+  profiles: ProjectTerrainArcProfiles = {}
 ): ProjectTerrainArcSnapshot | null {
   const stored = arcs.flatMap((arc): StoredTerrainArc[] => {
-    if (arc.kind !== "terrain" || !BODY_IDS.has(arc.id)) return [];
-    const segments = (arc.segments ?? [arc.points]).map((segment) =>
-      segment.map((point) => ({ ...point }))
-    );
-    if (!segments.some((segment) => segment.length > 0)) return [];
-    return [{
-      id: arc.id,
-      riseAtMilliseconds: arc.riseAt.getTime(),
-      setAtMilliseconds: arc.setAt.getTime(),
-      segments,
-    }];
+    const entry = arc.kind === "terrain" ? storeArc(arc) : null;
+    return entry ? [entry] : [];
   });
-  if (stored.length === 0) return null;
+  const storedProfiles = Object.values(profiles).flatMap((profile): StoredTerrainProfile[] => {
+    const arc = profile?.arc?.kind === "profile" ? storeArc(profile.arc) : null;
+    return arc && profile ? [{ arc, coveredTimes: [...profile.coveredTimes] }] : [];
+  });
+  if (stored.length + storedProfiles.length === 0) return null;
   return {
     version: SNAPSHOT_VERSION,
     contextKey,
     savedAtIso: new Date().toISOString(),
     arcs: stored,
+    profiles: storedProfiles,
+  };
+}
+
+function restoreArc(arc: StoredTerrainArc, kind: "terrain" | "profile"): TripodCandidateRiseSetArc {
+  const segments = arc.segments.map((segment) => segment.map((point) => ({ ...point })));
+  return {
+    id: arc.id,
+    riseAt: new Date(arc.riseAtMilliseconds),
+    setAt: new Date(arc.setAtMilliseconds),
+    points: segments.flat(),
+    segments,
+    kind,
   };
 }
 
@@ -155,17 +192,17 @@ export function restoreProjectTerrainArcs(
   expectedContextKey: string
 ): TripodCandidateRiseSetArc[] {
   if (!snapshot || !validSnapshot(snapshot) || snapshot.contextKey !== expectedContextKey) return [];
-  return snapshot.arcs.map((arc) => {
-    const segments = arc.segments.map((segment) => segment.map((point) => ({ ...point })));
-    return {
-      id: arc.id,
-      riseAt: new Date(arc.riseAtMilliseconds),
-      setAt: new Date(arc.setAtMilliseconds),
-      points: segments.flat(),
-      segments,
-      kind: "terrain" as const,
-    };
-  });
+  return snapshot.arcs.map((arc) => restoreArc(arc, "terrain"));
+}
+
+export function restoreProjectTerrainArcProfiles(
+  snapshot: ProjectTerrainArcSnapshot | null,
+  expectedContextKey: string
+): ProjectTerrainArcProfiles {
+  if (!snapshot || !validSnapshot(snapshot) || snapshot.contextKey !== expectedContextKey) return {};
+  return Object.fromEntries(snapshot.profiles.map(({ arc, coveredTimes }) => [
+    arc.id, { arc: restoreArc(arc, "profile"), coveredTimes: new Set(coveredTimes) },
+  ]));
 }
 
 export async function loadProjectTerrainArcSnapshot(

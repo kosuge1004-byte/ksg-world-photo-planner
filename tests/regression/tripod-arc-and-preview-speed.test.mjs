@@ -116,6 +116,7 @@ test("multiple cached intersections collapse to the same farthest candidate as t
 
 test("rise-set guides use thinner red dashes and 3D adds the white camera sight line", async () => {
   const css = await readFile(new URL("../../src/App.css", import.meta.url), "utf8");
+  const overlay = await readFile(new URL("../../src/components/Map2DOverlay.tsx", import.meta.url), "utf8");
   const candidateEntities = await readFile(
     new URL("../../src/cesium/tripodCandidateEntities.ts", import.meta.url),
     "utf8"
@@ -126,11 +127,15 @@ test("rise-set guides use thinner red dashes and 3D adds the white camera sight 
   );
   const app = await readFile(new URL("../../src/App.tsx", import.meta.url), "utf8");
 
-  assert.match(css, /\.map-tripod-rise-set-arc\s*\{[\s\S]*?stroke:\s*rgba\(255, 42, 42, \.98\);[\s\S]*?stroke-width:\s*\.625;[\s\S]*?stroke-dasharray:\s*6 4;/);
+  assert.match(css, /\.map-tripod-rise-set-arc\s*\{[\s\S]*?stroke:\s*rgba\(255, 105, 105, \.98\);[\s\S]*?stroke-width:\s*\.625;[\s\S]*?stroke-dasharray:\s*6 4;/);
+  assert.match(css, /\.map-tripod-rise-set-arc\.terrain\s*\{\s*stroke:\s*rgba\(255, 42, 42, \.98\);\s*stroke-dasharray:\s*none;/);
+  assert.match(overlay, /\.sort\(\(a, b\) => Number\(b\.kind === "terrain"\) - Number\(a\.kind === "terrain"\)\)/);
   assert.match(candidateEntities, /PolylineDashMaterialProperty/);
   // 2026-10-08: 目安の線（破線）の太さは従来どおり。標高を加味した線（実線）だけ少し太い。
   assert.match(candidateEntities, /width:\s*viewer\.scene\.globe\?\.show === true \? \(arc\.kind === "terrain" \? 1\.25 : 0\.625\) : 2\.5/);
   assert.match(candidateEntities, /Color\.RED\.withAlpha\(0\.98\)/);
+  assert.match(candidateEntities, /const CALCULATED_ARC_COLOR = Color\.fromCssColorString\("#ff6969"\)/);
+  assert.match(candidateEntities, /zIndex:\s*arc\.kind === "terrain" \? 0 : arc\.kind === "profile" \? 2 : 1/);
   assert.match(sightLine, /Color\.WHITE\.withAlpha/);
   assert.match(sightLine, /PolylineDashMaterialProperty/);
   assert.match(sightLine, /ellipsoidalHeightMeters\(tripod\) \+ lensCenterHeightMeters/);

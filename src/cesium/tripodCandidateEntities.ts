@@ -19,6 +19,7 @@ import {
 
 const ENTITY_ID_PREFIX = "ksg-tripod-candidate";
 const ISOLATED_POINT_COLOR = Color.fromCssColorString("#ff2a2a");
+const CALCULATED_ARC_COLOR = Color.fromCssColorString("#ff6969");
 
 const CANDIDATE_COLOR_BY_ID: Record<CelestialBodyId, string> = {
   sun: "#ffc928",
@@ -119,7 +120,7 @@ export function updateTripodCandidateEntities(
     );
     if (positions.length < 4) continue;
     viewer.entities.add(new Entity({
-      id: `${ENTITY_ID_PREFIX}:${arc.id}-rise-set-arc-${segmentIndex}`,
+      id: `${ENTITY_ID_PREFIX}:${arc.id}-${arc.kind ?? "flat"}-rise-set-arc-${segmentIndex}`,
       name: `${arc.points[0]?.label ?? arc.id}の出から入までの三脚候補線`,
       polyline: {
         // 2026-10-05修正: Google Photorealistic 3D（globe無し）では、線を
@@ -132,17 +133,18 @@ export function updateTripodCandidateEntities(
         positions: Cartesian3.fromDegreesArray(positions),
         clampToGround: true,
         classificationType: ClassificationType.BOTH,
+        zIndex: arc.kind === "terrain" ? 0 : arc.kind === "profile" ? 2 : 1,
         // 従来の三脚候補線(1.25px)からさらに半分へ細くする。
         // 2026-10-06: Google Photorealistic 3D（globe無し）では、0.625pxの
         // 貼り付け線が建物や樹木の細かい凹凸で途切れてほとんど見えなかったため、
         // その表示のときだけ太くする。地形(globe)表示の太さは従来どおり。
         // 実線（標高を加味した線）は破線より細く見えるため、地形表示では少し太くする。
         width: viewer.scene.globe?.show === true ? (arc.kind === "terrain" ? 1.25 : 0.625) : 2.5,
-        // 標高を加味した線は実線、地面を平らと仮定した目安の線は破線。
+        // 精密確認した区間は実線、計算途中の目安は破線。
         material: arc.kind === "terrain"
           ? new ColorMaterialProperty(Color.RED.withAlpha(0.98))
           : new PolylineDashMaterialProperty({
-              color: Color.RED.withAlpha(0.98),
+              color: CALCULATED_ARC_COLOR.withAlpha(0.98),
               dashLength: 12,
               dashPattern: 255,
             }),

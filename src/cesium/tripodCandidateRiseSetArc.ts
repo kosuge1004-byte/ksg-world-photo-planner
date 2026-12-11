@@ -65,9 +65,9 @@ export type RiseSetArcModel = {
 
 /**
  * flat   : 三脚を立てる地面の高さを1つに仮定した目安の線（地形データが無い地点）。
- * terrain: 方位ごとの地形の断面と視線の交点を時刻ごとに求めた線（標高を加味）。
+ * profile: DEM断面で計算した交点の線。terrain: 交点を精密探索で確かめた線。
  */
-export type TripodCandidateRiseSetArcKind = "flat" | "terrain";
+export type TripodCandidateRiseSetArcKind = "flat" | "profile" | "terrain";
 
 export type TripodCandidateRiseSetArc = {
   id: RiseSetCandidateBodyId;

@@ -483,8 +483,10 @@ function placePoint(
 
 export type BuildTerrainRiseSetArcOptions = {
   signal?: AbortSignal;
-  /** 近傍の先行表示だけ、未確認の方位を切れ目にして確認済み区間を残す。 */
+  /** 未取得の方位を切れ目にして、取得済みの区間を残す。 */
   allowMissingSections?: boolean;
+  /** 表示用の交点では、検索上限を表す補助点を使わない。 */
+  allowRangeLimitPoints?: boolean;
   /** この件数の時刻を処理するごとに描画へ処理を譲る。0以下なら譲らない。 */
   yieldEverySamples?: number;
 };
@@ -522,6 +524,7 @@ export async function buildTerrainRiseSetArc(
     }
     processed += 1;
     if (!sampleHasRay(sample)) {
+      if (options.allowRangeLimitPoints === false) { closeSegment(); continue; }
       // 地平線すれすれ（高度0.25度以下）は視線を作らない。目安の線と同じく
       // 検索上限の円周へ収めるため、下のbeyondと同じ扱いにする。
       const horizonGeometry = sampleGeometry(model, { ...sample, rayAltitudeDegrees: 0.25 });
@@ -543,6 +546,7 @@ export async function buildTerrainRiseSetArc(
     const geometry = sampleGeometry(model, sample);
     const outcome = terrainIntersectionForSample(model, sample, section);
     if (!geometry || outcome.type === "none") { closeSegment(); continue; }
+    if (outcome.type === "beyond" && options.allowRangeLimitPoints === false) { closeSegment(); continue; }
     const placed = placePoint(timeline, sample, outcome, geometry);
     if (!placed) { closeSegment(); continue; }
     if (outcome.type === "hit" && outcome.nearCrossings.length > 0) {

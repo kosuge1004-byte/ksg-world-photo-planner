@@ -162,15 +162,17 @@ export function Map2DOverlayComponent({
     : null;
   // 2026-10-08: 線は区間ごとに描く。標高を加味した線は、交点が尾根をまたいで別の斜面へ
   // 移る箇所で途切れる（1本につなぐと実在しない直線ができる）。
-  const candidateRiseSetArcPixels = candidateRiseSetArcs.flatMap((arc) =>
-    riseSetArcSegments(arc).map((segment, segmentIndex) => ({
-      key: `${arc.id}-rise-set-tripod-arc-${segmentIndex}`,
-      terrain: arc.kind === "terrain",
-      points: segment.map((candidate) =>
-        projectCoordinatesToMapPixel(candidate, center, zoom, size)
-      ),
-    }))
-  );
+  const candidateRiseSetArcPixels = [...candidateRiseSetArcs]
+    .sort((a, b) => Number(b.kind === "terrain") - Number(a.kind === "terrain"))
+    .flatMap((arc) =>
+      riseSetArcSegments(arc).map((segment, segmentIndex) => ({
+        key: `${arc.id}-${arc.kind ?? "flat"}-rise-set-tripod-arc-${segmentIndex}`,
+        terrain: arc.kind === "terrain",
+        points: segment.map((candidate) =>
+          projectCoordinatesToMapPixel(candidate, center, zoom, size)
+        ),
+      }))
+    );
   const isolatedArcPoints = candidateRiseSetArcs.flatMap(riseSetArcIsolatedPoints);
   const isolatedArcPointKeys = new Set(isolatedArcPoints.map(tripodCandidatePositionKey));
 
@@ -185,7 +187,7 @@ export function Map2DOverlayComponent({
         {candidateRiseSetArcPixels.map((arc) => arc.points.length >= 2 ? (
           <polyline
             key={arc.key}
-            // 標高を加味した線は実線、地面を平らと仮定した目安の線は破線。
+            // 同じ座標でも破線が見えるよう、実線の上に重ねる。
             className={arc.terrain ? "map-tripod-rise-set-arc terrain" : "map-tripod-rise-set-arc"}
             points={arc.points.map((point) => `${point.x},${point.y}`).join(" ")}
           />
