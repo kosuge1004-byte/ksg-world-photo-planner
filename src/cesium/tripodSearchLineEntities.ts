@@ -69,6 +69,7 @@ export function updateTripodSearchLineEntities(
           positions: Cartesian3.fromDegreesArray([
             line.start.longitude,
             line.start.latitude,
+            ...(line.confirmedAnchor ? [line.confirmedAnchor.longitude, line.confirmedAnchor.latitude] : []),
             line.end.longitude,
             line.end.latitude,
           ]),

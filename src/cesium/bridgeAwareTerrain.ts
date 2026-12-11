@@ -12,6 +12,7 @@ import {
   geoidHeightMetersForTerrainSample,
   sampleWorldTerrain,
   sampleWorldTerrainNeutral,
+  type TerrainSamplingOptions,
 } from "./worldTerrain";
 
 type GsiMaximumDetail = "1m" | "5m" | "10m";
@@ -87,9 +88,10 @@ async function resolveApproaches(
 export async function sampleTripodSupportSurface(
   points: Cartographic[],
   signal?: AbortSignal,
-  maximumDetail?: GsiMaximumDetail
+  maximumDetail?: GsiMaximumDetail,
+  options?: TerrainSamplingOptions
 ): Promise<Cartographic[]> {
-  const base = await sampleWorldTerrain(points, signal, maximumDetail);
+  const base = await sampleWorldTerrain(points, signal, maximumDetail, options);
   if (base.length === 0 || signal?.aborted) return base;
   const contexts = await lookupGsiBridgeSurfaceContexts(
     base.map((sample) => ({

@@ -144,11 +144,14 @@ import {
 import { findMoonriseOnDate, isDateKey, type MoonriseInput } from "./time/moonrise";
 import {
   buildTerrainRiseSetArc,
+  confirmTerrainRiseSetArc,
   farthestTripodCandidatesByBody,
   requiredTerrainBearings,
   selectTripodCandidateRiseSetArc,
+  terrainArcWindow,
 } from "./cesium/tripodCandidateTerrainArc";
 import {
+  loadInteractiveTerrainWindow,
   loadTerrainSectionLookup,
   terrainSectionSourcesFor,
 } from "./cache/tripodTerrainSections";
@@ -172,7 +175,7 @@ import {
   setExactTripodCandidates,
 } from "./cesium/tripodCandidateExactCache";
 import { warmGsiDeviceTilesFromPersistentCache } from "./cesium/gsiDemTileCache";
-import { buildTripodSearchBaseLines } from "./cesium/tripodSearchLine";
+import { alignTripodSearchBaseLines, buildTripodSearchBaseLines } from "./cesium/tripodSearchLine";
 import { clearTripodSearchLineEntities, updateTripodSearchLineEntities } from "./cesium/tripodSearchLineEntities";
 import { clearTripodCandidateEntities, updateTripodCandidateEntities } from "./cesium/tripodCandidateEntities";
 import { loadLastSession, saveLastSessionPins } from "./storage/lastSession";
@@ -187,7 +190,6 @@ import {
   sceneHasPending3dContent,
 } from "./cesium/interactive3dPerformance";
 import {
-  calculateKarneyDestinationPoint,
   calculateKarneyLineMetrics,
   calculateKarneySurfaceDistanceMeters,
 } from "./geodesy/karneyGeodesic";
@@ -1143,10 +1145,16 @@ function App() {
     useState<Partial<Record<number, boolean>>>({});
   const [tripodCandidates, setTripodCandidates] =
     useState<TripodCandidate[]>([]);
-  const tripodArcCandidateContext = useRef(new WeakMap<TripodCandidate, {
+  const tripodCandidateContexts = useRef(new WeakMap<TripodCandidate, {
     subject: GroundPoint;
     timestampMilliseconds: number;
     lensCenterHeightMeters: number;
+    calculationMode: CalculationMode;
+    refractionWeather?: RefractionWeatherContext;
+    accuracyMode: PrecisionSettings["accuracyMode"];
+    refractionMode: PrecisionSettings["refractionCorrectionMode"];
+    maxDistanceMeters: number;
+    doubleCheckEnabled: boolean;
   }>());
   // 2026-09-02変更（明示指示により）: 計算中の暫定候補（地形未確認の
   // 理論値）は地図に表示しない方針となったため撤去した。表示するのは
@@ -1154,8 +1162,7 @@ function App() {
   const [tripodCandidateSelectionOpen, setTripodCandidateSelectionOpen] =
     useState(false);
   const tripodCandidatesRef = useRef<TripodCandidate[]>([]);
-  // 時間軸操作中/操作直後の滑らかな追従専用。新しい精密探索を開始しても
-  // 直前に確定した候補を消さず、同一被写体であれば距離ヒントと再投影の基準に使う。
+  // 同一被写体であれば前回の確定結果を次の探索の距離ヒントに使う。
   // tripodCandidatesRef は進行中の部分結果で更新されるため、確定値は別refで保持する。
   const lastConfirmedTripodCandidatesRef = useRef<TripodCandidate[]>([]);
   const lastConfirmedTripodSubjectRef = useRef<{ latitude: number; longitude: number } | null>(null);
@@ -2144,7 +2151,7 @@ function App() {
     ]
   );
 
-  const tripodSearchLines = useMemo(
+  const tripodSearchBaseLines = useMemo(
     () => buildTripodSearchBaseLines(
       subjectPoint,
       tripodCandidateSourcePoints,
@@ -2349,6 +2356,8 @@ function App() {
       calculationMode,
       maxDistanceMeters,
       refractionWeather: previewRefractionWeather,
+      accuracyMode: precisionSettings.accuracyMode,
+      refractionMode: precisionSettings.refractionCorrectionMode,
       revision: terrainSectionRevision,
       passKey: (["sun", "moon", "milkyWay"] as RiseSetCandidateBodyId[])
         .map((id) => `${id}:${arcPassFor(id)}`)
@@ -2365,6 +2374,8 @@ function App() {
     cameraSettings.lensCenterHeightMeters,
     calculationMode,
     precisionSettings.tripodSearchMaxDistanceMeters,
+    precisionSettings.accuracyMode,
+    precisionSettings.refractionCorrectionMode,
     previewRefractionWeather,
     terrainSectionRevision,
     arcPassFor,
@@ -2372,9 +2383,19 @@ function App() {
   const terrainArcProjectContextKey = useMemo(() => terrainArcRequest
     ? projectTerrainArcContextKey(terrainArcRequest)
     : null, [terrainArcRequest]);
+  const terrainArcFocusRef = useRef(selectedDate.getTime());
+  terrainArcFocusRef.current = selectedDate.getTime();
+  const foregroundTripodStatusRef = useRef(tripodCandidateCalculationStatus);
+  foregroundTripodStatusRef.current = tripodCandidateCalculationStatus;
+  const directArcWindowAttemptRef = useRef<string | null>(null);
+  const verifiedArcPointsRef = useRef<{
+    contextKey: string;
+    byBody: Map<RiseSetCandidateBodyId, Map<number, TripodCandidate>>;
+  } | null>(null);
   type TerrainArcCalculationResult = {
     request: NonNullable<typeof terrainArcRequest>;
     arcs: Partial<Record<RiseSetCandidateBodyId, TripodCandidateRiseSetArc>>;
+    previews: Partial<Record<RiseSetCandidateBodyId, TripodCandidateRiseSetArc>>;
     completed: Partial<Record<RiseSetCandidateBodyId, true>>;
   };
   const [terrainArcResult, setTerrainArcResult] = useState<TerrainArcCalculationResult | null>(null);
@@ -2400,6 +2421,7 @@ function App() {
     const restored: TerrainArcCalculationResult = {
       request: terrainArcRequest,
       arcs: Object.fromEntries(restoredArcs.map((arc) => [arc.id, arc])),
+      previews: {},
       completed: Object.fromEntries(restoredArcs.map((arc) => [arc.id, true])),
     };
     terrainArcResultRef.current = restored;
@@ -2418,6 +2440,11 @@ function App() {
     let retryTimerId: number | undefined;
     void (async () => {
       const previous = terrainArcResultRef.current;
+      const contextKey = projectTerrainArcContextKey(request);
+      if (verifiedArcPointsRef.current?.contextKey !== contextKey) {
+        verifiedArcPointsRef.current = { contextKey, byBody: new Map() };
+      }
+      const verifiedByBody = verifiedArcPointsRef.current.byBody;
       const reusable = previous !== null &&
         previous.request.subject === request.subject &&
         previous.request.dayStart === request.dayStart &&
@@ -2426,11 +2453,14 @@ function App() {
         previous.request.calculationMode === request.calculationMode &&
         previous.request.maxDistanceMeters === request.maxDistanceMeters &&
         previous.request.refractionWeather === request.refractionWeather &&
+        previous.request.accuracyMode === request.accuracyMode &&
+        previous.request.refractionMode === request.refractionMode &&
         previous.request.revision === request.revision &&
         previous.request.passKey === request.passKey;
       const arcs: Partial<Record<RiseSetCandidateBodyId, TripodCandidateRiseSetArc>> = reusable && previous
         ? { ...previous.arcs }
         : {};
+      const previews = reusable && previous ? { ...previous.previews } : {};
       const completed: Partial<Record<RiseSetCandidateBodyId, true>> = reusable && previous
         ? { ...previous.completed }
         : {};
@@ -2439,6 +2469,7 @@ function App() {
         const result: TerrainArcCalculationResult = {
           request,
           arcs: { ...arcs },
+          previews: { ...previews },
           completed: { ...completed },
         };
         terrainArcResultRef.current = result;
@@ -2448,12 +2479,12 @@ function App() {
       let needsRetry = false;
       for (const id of request.ids) {
         if (completed[id]) continue;
-        // 精密な候補点を計算中は、表示中の線を先に完成させた後で負荷を譲る。
-        // 候補点の計算が終わると依存値が変わり、残りの天体をここから再開する。
-        if (
-          id !== request.priorityId &&
-          tripodCandidateCalculationStatus === "calculating"
-        ) break;
+        // 候補点の状態変化で表示中の赤線の通信を中断しない。
+        // 非表示天体の先読みだけを候補点の計算後まで待つ。
+        while (id !== request.priorityId && foregroundTripodStatusRef.current === "calculating") {
+          await new Promise<void>((resolve) => window.setTimeout(resolve, 250));
+          if (controller.signal.aborted) return;
+        }
         try {
           // 時刻ごとの天体方向の計算（数百時刻ぶん）で画面の更新を止めないよう、
           // いったん描画へ処理を譲ってから始める。
@@ -2477,14 +2508,62 @@ function App() {
             publish();
             continue;
           }
+          const sectionRequest = {
+            subject: request.subject,
+            lensCenterHeightMeters: request.lensCenterHeightMeters,
+            maxDistanceMeters: request.maxDistanceMeters,
+            revision: request.revision,
+          };
+          const cached = verifiedByBody.get(id) ?? new Map<number, TripodCandidate>();
+          verifiedByBody.set(id, cached);
+          const verifyOptions = {
+            selectedTime: terrainArcFocusRef.current,
+            cached,
+            signal: controller.signal,
+            resolveWeather: resolveTripodCandidateRefractionWeather,
+          };
+          if (id === request.priorityId) {
+            const windowTimeline = terrainArcWindow(timeline, terrainArcFocusRef.current);
+            const samples = windowTimeline.model.samples;
+            const firstTime = samples[0].timestampMilliseconds;
+            const lastTime = samples[samples.length - 1].timestampMilliseconds;
+            const windowKey = `${projectTerrainArcContextKey(request)}|${id}|${firstTime}|${lastTime}`;
+            const priorSamples = previews[id]?.model?.samples;
+            if (priorSamples?.[0]?.timestampMilliseconds !== firstTime ||
+              priorSamples?.at(-1)?.timestampMilliseconds !== lastTime) {
+              const bearings = requiredTerrainBearings(windowTimeline);
+              const near = await withAbortableTimeout(
+                (signal) => loadTerrainSectionLookup({ ...sectionRequest, bearings, signal }),
+                4_000, "選択時刻付近の地形断面が応答しませんでした", controller.signal
+              ).catch(() => null);
+              if (controller.signal.aborted) return;
+              let lookup = near?.lookup;
+              if (!lookup && directArcWindowAttemptRef.current !== windowKey) {
+                directArcWindowAttemptRef.current = windowKey;
+                lookup = await loadInteractiveTerrainWindow(
+                  request.subject, request.maxDistanceMeters, bearings, controller.signal
+                ) ?? undefined;
+              }
+              if (controller.signal.aborted) return;
+              if (lookup) {
+                const seedArc = await buildTerrainRiseSetArc(windowTimeline, lookup, {
+                  signal: controller.signal, allowMissingSections: true,
+                });
+                const previewOptions = near ? verifyOptions : { ...verifyOptions, cached: new Map<number, TripodCandidate>() };
+                const preview = seedArc ? (await confirmTerrainRiseSetArc(seedArc, previewOptions)).arc : null;
+                if (controller.signal.aborted) return;
+                if (preview) {
+                  previews[id] = preview;
+                  publish();
+                }
+              }
+            }
+          }
           let sections: Awaited<ReturnType<typeof loadTerrainSectionLookup>> = null;
           for (let attempt = 0; attempt < 3 && !sections; attempt += 1) {
             sections = await loadTerrainSectionLookup({
-              subject: request.subject,
-              lensCenterHeightMeters: request.lensCenterHeightMeters,
-              maxDistanceMeters: request.maxDistanceMeters,
+              ...sectionRequest,
               bearings: requiredTerrainBearings(timeline),
-              revision: request.revision,
               signal: controller.signal,
             });
             if (!sections && attempt < 2) {
@@ -2496,9 +2575,22 @@ function App() {
             needsRetry = true;
             continue;
           }
-          const arc = await buildTerrainRiseSetArc(timeline, sections.lookup, { signal: controller.signal });
+          const seedArc = await buildTerrainRiseSetArc(timeline, sections.lookup, { signal: controller.signal });
+          const verified = seedArc ? await confirmTerrainRiseSetArc(seedArc, {
+            ...verifyOptions,
+            onProgress: id === request.priorityId ? (confirmed) => {
+              previews[id] = confirmed;
+              publish();
+            } : undefined,
+          }) : { arc: null, complete: true };
           if (controller.signal.aborted) return;
+          if (!verified.complete) {
+            needsRetry = true;
+            continue;
+          }
+          const arc = verified.arc;
           if (arc) arcs[id] = arc;
+          delete previews[id];
           completed[id] = true;
           publish();
         } catch (error) {
@@ -2531,7 +2623,7 @@ function App() {
       controller.abort();
       if (retryTimerId !== undefined) window.clearTimeout(retryTimerId);
     };
-  }, [terrainArcRequest, tripodCandidateCalculationStatus, terrainArcRetrySequence]);
+  }, [terrainArcRequest, terrainArcRetrySequence, resolveTripodCandidateRefractionWeather]);
 
   // プリセットを開いた後に確定線が完成した場合も自動保存する。
   // これにより旧プリセットは破壊的移行なしで、1回完成後から高速復元できる。
@@ -2571,10 +2663,26 @@ function App() {
     cameraSettings.lensCenterHeightMeters,
   ]);
 
-  // 2026-09-10追記: 被写体→天体方位の破線は元々2Dマップ(Map2DOverlay.tsx)
-  // にしか実装が無く、3D表示中は最初から描画されなかった(仕様漏れ)。
-  // 2Dと同じ元データ(tripodSearchLines)を、3D表示中だけ地表クランプの
-  // Cesiumエンティティとしても描画する。
+  // 地図・候補選択・方位線には、表示中の時刻と探索条件で得た座標だけを渡す。
+  const displayedTripodCandidates = useMemo(() =>
+    !subjectPoint ? [] : farthestTripodCandidatesByBody(tripodCandidates.filter((candidate) => {
+      const context = tripodCandidateContexts.current.get(candidate);
+      return context?.subject === subjectPoint &&
+        context.timestampMilliseconds === selectedDate.getTime() &&
+        context.lensCenterHeightMeters === cameraSettings.lensCenterHeightMeters &&
+        context.calculationMode === calculationMode &&
+        context.refractionWeather === previewRefractionWeather &&
+        context.accuracyMode === precisionSettings.accuracyMode &&
+        context.refractionMode === precisionSettings.refractionCorrectionMode &&
+        context.maxDistanceMeters === precisionSettings.tripodSearchMaxDistanceMeters &&
+        context.doubleCheckEnabled === precisionSettings.tripodCandidateDoubleCheckEnabled;
+    })),
+  [subjectPoint, tripodCandidates, selectedDate, cameraSettings.lensCenterHeightMeters,
+    calculationMode, previewRefractionWeather, precisionSettings]);
+  const tripodSearchLines = useMemo(
+    () => alignTripodSearchBaseLines(tripodSearchBaseLines, displayedTripodCandidates),
+    [tripodSearchBaseLines, displayedTripodCandidates]
+  );
   useEffect(() => {
     const viewer = mapViewerRef.current;
     if (!viewer || viewer.isDestroyed()) return;
@@ -2587,58 +2695,6 @@ function App() {
       if (!viewer.isDestroyed()) clearTripodSearchLineEntities(viewer);
     };
   }, [tripodSearchLines, mapDisplayMode, mapReady]);
-
-  const displayedTripodCandidates = useMemo(() => {
-    if (!timelineInteracting || !subjectPoint) {
-      // 2026-09-02変更（明示指示により）: 計算中の暫定候補（地球を完全な
-      // 球体とみなした理論値、solutionType: "preliminary"）は地図に表示
-      // しない。表示するのは地形確認まで完了した確定候補（tripodCandidates）
-      // のみとする。以前はここで暫定候補を補って先行表示していたが、
-      // 候補が見つかるたびに地図の描画が頻繁に更新される負荷の原因にも
-      // なっていたため、確定時の1回だけ描画する形にする。
-      return farthestTripodCandidatesByBody(tripodCandidates);
-    }
-    const previousById = new Map(
-      farthestTripodCandidatesByBody(lastConfirmedTripodCandidatesRef.current)
-        .map((candidate) => [candidate.id, candidate] as const)
-    );
-    // ドラッグ中は通信を伴うDEM探索を行わず、直前に確定した全交点の距離を
-    // 現在時刻の天体方位へ再投影する。赤線と同じ最遠交点だけを表示する。
-    return tripodCandidateSourcePoints.flatMap((point) => {
-      if (!celestialVisibility[point.id] || point.altitudeDegrees <= 0.25) return [];
-      const previous = previousById.get(point.id);
-      if (!previous) return [];
-      // 2026-10-08修正: 候補の distanceMeters は被写体からの直線距離（視線に沿った
-      // 距離）で、地表に沿った距離より長い。そのまま地表の距離として使うと、太陽が
-      // 高いほど候補点が遠くへずれていた。地表に沿った距離へ直してから写す。
-      const groundDistanceMeters = calculateKarneyLineMetrics(
-        { ...subjectPoint, height: 0 },
-        { latitude: previous.latitude, longitude: previous.longitude, height: 0, label: previous.label }
-      ).distanceMeters;
-      const destination = calculateKarneyDestinationPoint(
-        subjectPoint,
-        (point.azimuthDegrees + 180) % 360,
-        groundDistanceMeters
-      );
-      return [{
-        ...previous,
-        label: point.label,
-        latitude: destination.latitude,
-        longitude: destination.longitude,
-      }];
-    });
-  }, [
-    celestialVisibility,
-    subjectPoint,
-    timelineInteracting,
-    tripodCandidateSourcePoints,
-    tripodCandidates,
-  ]);
-
-  const selectableDisplayedTripodCandidates = useMemo(
-    () => displayedTripodCandidates,
-    [displayedTripodCandidates]
-  );
 
   // 正確な地形線を優先。前後の線へ接続できない確定点は独立した赤点にする。
   const tripodCandidateRiseSetArcs = useMemo(() => {
@@ -2654,26 +2710,26 @@ function App() {
       result.request.calculationMode === terrainArcRequest.calculationMode &&
       result.request.maxDistanceMeters === terrainArcRequest.maxDistanceMeters &&
       result.request.refractionWeather === terrainArcRequest.refractionWeather &&
+      result.request.accuracyMode === terrainArcRequest.accuracyMode &&
+      result.request.refractionMode === terrainArcRequest.refractionMode &&
       result.request.revision === terrainArcRequest.revision &&
       result.request.passKey === terrainArcRequest.passKey
     ));
     const exactCandidates = new Map(
-      (timelineInteracting ? [] : displayedTripodCandidates.filter((candidate) => {
-        const context = tripodArcCandidateContext.current.get(candidate);
-        return context?.subject === terrainArcRequest.subject &&
-          context.timestampMilliseconds === selectedDate.getTime() &&
-          context.lensCenterHeightMeters === terrainArcRequest.lensCenterHeightMeters;
-      }))
-        .map((candidate) => [candidate.id, candidate] as const)
+      displayedTripodCandidates.map((candidate) => [candidate.id, candidate] as const)
     );
     const fallbackArcs = new Map(
       tripodCandidateRiseSetBaseArcs.map((arc) => [arc.id, arc] as const)
     );
     return terrainArcRequest.ids.flatMap((id) => {
       if (!celestialVisibility[id]) return [];
+      const hasConfirmedCandidate = displayedTripodCandidates.some((candidate) =>
+        candidate.id === id && candidate.solutionType !== "preliminary" &&
+        candidate.solutionType !== "direction-only"
+      );
       const arc = selectTripodCandidateRiseSetArc(
-        terrainArcRequest.expectsTerrain && sameLine ? result?.arcs[id] : undefined,
-        fallbackArcs.get(id),
+        terrainArcRequest.expectsTerrain && sameLine ? result.arcs[id] ?? result.previews[id] : undefined,
+        hasConfirmedCandidate ? undefined : fallbackArcs.get(id),
         exactCandidates.get(id),
         selectedDate.getTime()
       );
@@ -2686,7 +2742,6 @@ function App() {
     displayedTripodCandidates,
     selectedDate,
     celestialVisibility,
-    timelineInteracting,
   ]);
 
   // 2026-10-01: 2DではMap2DOverlayが三脚候補点を描画しているが、3D側には
@@ -2750,8 +2805,7 @@ function App() {
       return;
     }
     if (timelineInteracting) {
-      // 操作中はdisplayedTripodCandidatesの軽量再投影を使用し、
-      // 操作停止後に下のDEM精密計算を一度だけ実行する。
+      // 操作停止後に選択時刻のDEM精密計算を一度だけ実行する。
       return;
     }
     if (isBearingProfileDownloadActive) {
@@ -2854,16 +2908,22 @@ function App() {
       subject: subjectPoint,
       timestampMilliseconds: selectedDate.getTime(),
       lensCenterHeightMeters: cameraSettings.lensCenterHeightMeters,
+      calculationMode,
+      refractionWeather: previewRefractionWeather,
+      accuracyMode: precisionSettings.accuracyMode,
+      refractionMode: precisionSettings.refractionCorrectionMode,
+      maxDistanceMeters: precisionSettings.tripodSearchMaxDistanceMeters,
+      doubleCheckEnabled: precisionSettings.tripodCandidateDoubleCheckEnabled,
     };
-    const rememberArcCandidateContext = (candidates: TripodCandidate[]) => {
-      for (const candidate of candidates) tripodArcCandidateContext.current.set(candidate, candidateContext);
+    const rememberTripodCandidateContexts = (candidates: TripodCandidate[]) => {
+      for (const candidate of candidates) tripodCandidateContexts.current.set(candidate, candidateContext);
     };
     const exactCacheKey = exactCacheEnabled ? calculationKey : null;
     const exactCachedCandidates = exactCacheKey
       ? getExactTripodCandidates(exactCacheKey)
       : null;
     if (exactCachedCandidates) {
-      rememberArcCandidateContext(exactCachedCandidates);
+      rememberTripodCandidateContexts(exactCachedCandidates);
       tripodCandidatesRef.current = exactCachedCandidates;
       lastConfirmedTripodCandidatesRef.current = exactCachedCandidates;
       lastConfirmedTripodSubjectRef.current = { latitude: subjectPoint.latitude, longitude: subjectPoint.longitude };
@@ -2885,9 +2945,7 @@ function App() {
 
     // キャッシュ・気象・地形I/Oを待たず、WGS84楕円体との理論交点を概算候補
     // として即時表示する。精密探索が完了した天体からaligned候補へ置き換える。
-    // 同一被写体の時刻変更では直前の確定候補を画面から消さない。
-    // 精密探索中もその候補を表示し続け、天体ごとの新しい確定解が届いた時点で
-    // 順次置換する。被写体が変わった場合だけ旧候補を破棄する。
+    // 同じ被写体では直前の結果を保持し、今回の条件で確定した点から表示する。
     if (!canReuseLastConfirmed) {
       tripodCandidatesRef.current = [];
       setTripodCandidates([]);
@@ -2938,7 +2996,7 @@ function App() {
           // 「確定した三脚候補」と表示される。確定候補が1件以上ある場合だけ
           // 高速経路を採用し、0件/nullはauthoritativeな通常探索へ進める。
           if (bearingProfileResult && bearingProfileResult.length > 0) {
-            rememberArcCandidateContext(bearingProfileResult);
+            rememberTripodCandidateContexts(bearingProfileResult);
             tripodCandidatesRef.current = bearingProfileResult;
             lastConfirmedTripodCandidatesRef.current = bearingProfileResult;
             lastConfirmedTripodSubjectRef.current = {
@@ -3070,7 +3128,7 @@ function App() {
                 () => {},
                 (resolvedId, resolvedCandidates) => {
                   if (cancelled || controller.signal.aborted || resolvedCandidates.length === 0) return;
-                  rememberArcCandidateContext(resolvedCandidates);
+                  rememberTripodCandidateContexts(resolvedCandidates);
                   // 先に完了した天体の全交点を即時表示し、遅い天体の完了を待たない。
                   setTripodCandidates((current) => {
                     if (cancelled || controller.signal.aborted) return current;
@@ -3091,7 +3149,7 @@ function App() {
           }
           if (!cancelled) {
             const displayedCandidates = candidates;
-            rememberArcCandidateContext(displayedCandidates);
+            rememberTripodCandidateContexts(displayedCandidates);
             tripodCandidatesRef.current = displayedCandidates;
             lastConfirmedTripodCandidatesRef.current = displayedCandidates;
             lastConfirmedTripodSubjectRef.current = { latitude: subjectPoint.latitude, longitude: subjectPoint.longitude };
@@ -3111,8 +3169,7 @@ function App() {
           if (isAbortError(error) && !watchdogTimedOut.current) return;
           console.warn("三脚候補地点を計算できませんでした", error);
           if (!cancelled) {
-            // 同一被写体の再計算失敗なら、直前の確定候補まで消して表示を跳ねさせない。
-            // 新しい被写体では旧候補を流用しない。
+            // 同一被写体では、再試行時の距離ヒントとして前回の確定結果を保持する。
             if (canReuseLastConfirmed) {
               tripodCandidatesRef.current = lastConfirmedTripodCandidatesRef.current;
               setTripodCandidates(lastConfirmedTripodCandidatesRef.current);
@@ -3120,8 +3177,6 @@ function App() {
               tripodCandidatesRef.current = [];
               setTripodCandidates([]);
             }
-            // 直前に確定していた候補は消さない。精密計算だけが失敗したことを
-            // 明示しつつ、候補確認・再試行のどちらも可能な状態を維持する。
             setTripodCandidateCalculationStatus("error");
             const isWatchdogTimeout = watchdogTimedOut.current;
             showUserNotice({
@@ -6767,9 +6822,9 @@ ${diagnosticMessage}
   ]);
 
   function placeTripodAtDisplayedCandidate() {
-    if (selectableDisplayedTripodCandidates.length === 0) return;
-    if (selectableDisplayedTripodCandidates.length === 1) {
-      selectTripodCandidate(selectableDisplayedTripodCandidates[0]);
+    if (displayedTripodCandidates.length === 0) return;
+    if (displayedTripodCandidates.length === 1) {
+      selectTripodCandidate(displayedTripodCandidates[0]);
       return;
     }
     setTripodCandidateSelectionOpen(true);
@@ -7473,7 +7528,7 @@ ${diagnosticMessage}
                   onOpenTripodInGoogleMaps={openTripodInGoogleMaps}
                   tripodAvailable={Boolean(tripodPoint)}
                   onPlaceTripodCandidate={placeTripodAtDisplayedCandidate}
-                  tripodCandidateAvailable={selectableDisplayedTripodCandidates.length > 0}
+                  tripodCandidateAvailable={displayedTripodCandidates.length > 0}
                 />
                 <ForegroundObjectControls
                   object={foregroundObject}
@@ -7670,7 +7725,7 @@ ${diagnosticMessage}
             <h2>三脚候補点を選択</h2>
             <p>三脚ピンを置く天体の候補点を選択してください。</p>
             <div className="tripod-candidate-selection-list">
-              {selectableDisplayedTripodCandidates.map((candidate) => (
+              {displayedTripodCandidates.map((candidate) => (
                 <button
                   key={`${candidate.id}-${candidate.intersectionIndex ?? 1}-${candidate.distanceMeters.toFixed(1)}`}
                   type="button"

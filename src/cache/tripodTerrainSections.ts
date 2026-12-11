@@ -1,5 +1,17 @@
+import { Cartographic } from "cesium";
 import type { GroundPoint } from "../types/points";
 import type { TerrainSection, TerrainSectionLookup } from "../cesium/tripodCandidateTerrainArc";
+import {
+  ABSOLUTE_MIN_DISTANCE_METERS,
+  ADAPTIVE_COARSE_MAX_SPAN_METERS,
+  densifyDistanceIntervals,
+  logarithmicDistances,
+  maximumTerrainProfileSamples,
+} from "../cesium/tripodCandidates";
+import { sampleTripodSupportSurface } from "../cesium/bridgeAwareTerrain";
+import { geoidHeightMetersForTerrainSample } from "../cesium/worldTerrain";
+import { calculateKarneyDestinationPoint } from "../geodesy/karneyGeodesic";
+import { withAbortableTimeout } from "../utils/abortableSemaphore";
 import { findPrecomputedBearingProfileTarget } from "../data/precomputedBearingProfileTargets";
 import { idFor } from "../subjectStorage";
 import {
@@ -125,6 +137,55 @@ let exactCache: { key: string; sections: Map<number, TerrainSection> } | null = 
 
 function exactBearingKey(bearing: number): number {
   return Math.round(bearing * 1_000_000) / 1_000_000;
+}
+
+const MAX_INTERACTIVE_WINDOW_POINTS = 1_800;
+const INTERACTIVE_WINDOW_TIMEOUT_MS = 8_000;
+
+/** 一括取得が使えないときだけ、現在時刻付近を候補点と同じDEM経路で補う。 */
+export async function loadInteractiveTerrainWindow(
+  subject: GroundPoint,
+  maxDistanceMeters: number,
+  bearings: readonly number[],
+  signal?: AbortSignal,
+  sample = sampleTripodSupportSurface
+): Promise<TerrainSectionLookup | null> {
+  if (signal?.aborted || bearings.length === 0 || bearings.length > 5) return null;
+  const distances = densifyDistanceIntervals(
+    logarithmicDistances({ minMeters: ABSOLUTE_MIN_DISTANCE_METERS, maxMeters: maxDistanceMeters }, 32),
+    ADAPTIVE_COARSE_MAX_SPAN_METERS, maximumTerrainProfileSamples(maxDistanceMeters)
+  );
+  if (distances.length * bearings.length > MAX_INTERACTIVE_WINDOW_POINTS) return null;
+
+  const sections = new Map<number, TerrainSection>();
+  const geoidModule = import("../../server/jpgeo2024Local.ts");
+  try {
+    await withAbortableTimeout(async (operationSignal) => {
+      await Promise.allSettled(bearings.map(async (bearing) => {
+        const coordinates = distances.map((distance) => calculateKarneyDestinationPoint(subject, bearing, distance));
+        const points = coordinates.map(({ longitude, latitude }) => Cartographic.fromDegrees(longitude, latitude));
+        const [heights, geoid] = await Promise.all([
+          sample(points, operationSignal, "1m", { allowWorldTerrainFallback: false, gsiPurpose: "interactive" }),
+          geoidModule,
+        ]);
+        if (operationSignal.aborted || heights.length !== points.length) return;
+        const usable = heights.map((point, index) => {
+          const usedGeoid = geoidHeightMetersForTerrainSample(point);
+          const { latitude, longitude } = coordinates[index];
+          const exactGeoid = geoid.lookupLocalJpgeo2024Height(latitude, longitude);
+          return usedGeoid !== undefined && exactGeoid !== null
+            ? point.height - usedGeoid + exactGeoid
+            : Number.NaN;
+        });
+        if (usable.every(Number.isFinite)) {
+          sections.set(exactBearingKey(bearing), { distancesMeters: distances, ellipsoidalHeightsMeters: usable });
+        }
+      }));
+    }, INTERACTIVE_WINDOW_TIMEOUT_MS, "選択時刻付近の地形取得がタイムアウトしました", signal);
+  } catch (error) {
+    if (signal?.aborted) throw signal.reason ?? error;
+  }
+  return sections.size > 0 ? (bearing) => sections.get(exactBearingKey(bearing)) ?? null : null;
 }
 
 async function loadExactSections(

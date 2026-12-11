@@ -1,5 +1,5 @@
-import type { CelestialBodyId, CelestialScreenPoint, CelestialVisibility } from "../types/celestial";
-import { calculateKarneyDestinationPoint } from "../geodesy/karneyGeodesic";
+import type { CelestialBodyId, CelestialScreenPoint, CelestialVisibility, TripodCandidate } from "../types/celestial";
+import { calculateKarneyDestinationPoint, calculateKarneyLineMetrics } from "../geodesy/karneyGeodesic";
 import type { GroundPoint } from "../types/points";
 export const TRIPOD_SEARCH_BASE_LINE_DISTANCE_METERS = 250_000;
 
@@ -9,6 +9,7 @@ export type TripodSearchBaseLine = {
   bearingDegrees: number;
   start: GroundPoint;
   end: GroundPoint;
+  confirmedAnchor?: Pick<GroundPoint, "latitude" | "longitude">;
 };
 
 function destinationGroundPoint(
@@ -27,6 +28,26 @@ function destinationGroundPoint(
     height: origin.height + 0.2,
     label: `${origin.label ?? "被写体"}からの三脚探索基礎ライン終端`,
   };
+}
+
+export function alignTripodSearchBaseLines(
+  lines: TripodSearchBaseLine[],
+  candidates: readonly TripodCandidate[]
+): TripodSearchBaseLine[] {
+  return lines.map((line) => {
+    const candidate = candidates.find((point) => point.id === line.id &&
+      point.solutionType !== "preliminary" && point.solutionType !== "direction-only");
+    if (!candidate || !Number.isFinite(candidate.latitude) || !Number.isFinite(candidate.longitude) ||
+      !Number.isFinite(candidate.height)) return line;
+    const { bearingDegrees, distanceMeters } = calculateKarneyLineMetrics(line.start, candidate);
+    if (distanceMeters < 1) return line;
+    return {
+      ...line,
+      bearingDegrees,
+      end: destinationGroundPoint(line.start, bearingDegrees, TRIPOD_SEARCH_BASE_LINE_DISTANCE_METERS),
+      confirmedAnchor: { latitude: candidate.latitude, longitude: candidate.longitude },
+    };
+  });
 }
 
 /**

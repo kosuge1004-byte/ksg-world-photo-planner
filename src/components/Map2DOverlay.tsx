@@ -196,9 +196,6 @@ export function Map2DOverlayComponent({
           // 測地線とMercator投影の非線形差で近距離（~1km）の候補点からも
           // 線が目に見えて外れる。画面上の方向は被写体直近1kmの測地線接線から
           // 求め、そこから画面端まで延長する。
-          const matchingCandidate = candidates
-            .filter((candidate) => candidate.id === line.id)
-            .sort((a, b) => a.distanceMeters - b.distanceMeters)[0];
           const localDirectionCoordinate = calculateKarneyDestinationPoint(
             line.start,
             line.bearingDegrees,
@@ -208,7 +205,7 @@ export function Map2DOverlayComponent({
           // Web Mercatorの非線形差があっても、時間軸連動線と候補点が
           // 見た目上きちんと交差する。
           const directionPixel = projectCoordinatesToMapPixel(
-            matchingCandidate ?? localDirectionCoordinate,
+            line.confirmedAnchor ?? localDirectionCoordinate,
             center,
             zoom,
             size

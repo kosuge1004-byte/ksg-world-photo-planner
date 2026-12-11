@@ -1,6 +1,7 @@
 import type { CalculationMode } from "../types/camera";
 import type { GroundPoint } from "../types/points";
 import type { RefractionWeatherContext } from "../search/refractionWeather";
+import type { AccuracyMode, RefractionCorrectionMode } from "../types/precision";
 import type {
   RiseSetCandidateBodyId,
   TripodCandidateRiseSetArc,
@@ -9,7 +10,7 @@ import type {
 import { DEVICE_CACHE_POLICIES } from "./cachePolicies";
 import { deleteDeviceCache, getDeviceCache, setDeviceCache } from "./deviceCache";
 
-const SNAPSHOT_VERSION = 1;
+const SNAPSHOT_VERSION = 2;
 const BODY_IDS = new Set<RiseSetCandidateBodyId>(["sun", "moon", "milkyWay"]);
 
 export type ProjectTerrainArcContextInput = {
@@ -20,6 +21,8 @@ export type ProjectTerrainArcContextInput = {
   calculationMode: CalculationMode;
   maxDistanceMeters: number;
   refractionWeather?: RefractionWeatherContext;
+  accuracyMode?: AccuracyMode;
+  refractionMode?: RefractionCorrectionMode;
   revision: string;
   passKey: string;
 };
@@ -60,6 +63,8 @@ export function projectTerrainArcContextKey(input: ProjectTerrainArcContextInput
     calculationMode: input.calculationMode,
     maxDistanceMeters: input.maxDistanceMeters,
     refractionWeather: input.refractionWeather ?? null,
+    accuracyMode: input.accuracyMode ?? null,
+    refractionMode: input.refractionMode ?? null,
     revision: input.revision,
     passKey: input.passKey,
   });

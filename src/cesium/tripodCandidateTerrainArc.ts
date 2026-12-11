@@ -5,6 +5,7 @@ import { calculateKarneyLineMetrics } from "../geodesy/karneyGeodesic";
 import type { TripodCandidate } from "../types/celestial";
 import {
   RISE_SET_BODY_LABELS,
+  sampleRiseSetArcAt,
   type RiseSetArcModel,
   type RiseSetArcSample,
   type RiseSetArcTimeline,
@@ -13,8 +14,10 @@ import {
 } from "./tripodCandidateRiseSetArc";
 import {
   buildCelestialBackwardRay,
+  confirmTripodProfileCandidateBatch,
   rayCartographicAtDistance,
   type CelestialSubjectRay,
+  type RefractionWeatherResolver,
 } from "./tripodCandidates";
 
 /**
@@ -77,6 +80,24 @@ export function requiredTerrainBearings(timeline: RiseSetArcTimeline): number[] 
   return [...bearings].sort((left, right) => left - right);
 }
 
+/** 全時間帯の計算に先立ち、表示時刻を含む連続した最大5サンプルを処理する。 */
+export function terrainArcWindow(
+  timeline: RiseSetArcTimeline,
+  timestampMilliseconds: number
+): RiseSetArcTimeline {
+  const { samples } = timeline.model;
+  let nearest = 0;
+  for (let index = 1; index < samples.length; index += 1) {
+    if (Math.abs(samples[index].timestampMilliseconds - timestampMilliseconds) <
+      Math.abs(samples[nearest].timestampMilliseconds - timestampMilliseconds)) nearest = index;
+  }
+  const start = Math.min(Math.max(0, nearest - 2), Math.max(0, samples.length - 5));
+  const window = samples.slice(start, start + 5);
+  const focusedSample = sampleRiseSetArcAt(timeline, timestampMilliseconds);
+  if (focusedSample && window.length) window[nearest - start] = focusedSample;
+  return { ...timeline, model: { ...timeline.model, samples: window } };
+}
+
 /** 同一天体に複数交点がある場合、赤線と同じ最遠交点だけを表示対象にする。 */
 export function farthestTripodCandidatesByBody(
   candidates: readonly TripodCandidate[]
@@ -135,6 +156,32 @@ export function alignTerrainArcToExactCandidate(
   // 目安線は別の高さ条件で求めているため、精密点に合わせて動かさない。
   if (arc.kind !== "terrain") return withIsolatedPoint();
 
+  const segments = arc.segments ?? [arc.points];
+  for (const segment of segments) {
+    const index = segment.findIndex((point, offset) => offset > 0 &&
+      segment[offset - 1].timestampMilliseconds < timestampMilliseconds &&
+      timestampMilliseconds < point.timestampMilliseconds);
+    if (index < 0) continue;
+    const before = segment[index - 1];
+    const after = segment[index];
+    const duration = after.timestampMilliseconds - before.timestampMilliseconds;
+    if (duration > maximumTimeDeltaMs) return withIsolatedPoint();
+    const edge = calculateKarneyLineMetrics(before, after);
+    const toCandidate = calculateKarneyLineMetrics(before, candidate);
+    const angle = (toCandidate.bearingDegrees - edge.bearingDegrees) * DEGREES_TO_RADIANS;
+    const along = toCandidate.distanceMeters * Math.cos(angle);
+    const across = toCandidate.distanceMeters * Math.sin(angle);
+    const expected = edge.distanceMeters * (timestampMilliseconds - before.timestampMilliseconds) / duration;
+    const tolerance = Math.min(MAX_CONNECTED_VERTEX_SHIFT_METERS, edge.distanceMeters / 2);
+    if (along < 0 || along > edge.distanceMeters || Math.hypot(along - expected, across) > tolerance) {
+      return withIsolatedPoint();
+    }
+    // 現在の確定点は実際の時刻に挿入し、前後の時刻の頂点を動かさない。
+    const inserted = segments.map((part) => part === segment
+      ? [...part.slice(0, index), isolated, ...part.slice(index)] : part);
+    return { ...arc, points: inserted.flat(), segments: inserted };
+  }
+
   let nearest: TripodCandidateRiseSetArcPoint | null = null;
   let nearestDelta = Number.POSITIVE_INFINITY;
   for (const point of arc.points) {
@@ -144,9 +191,8 @@ export function alignTerrainArcToExactCandidate(
       nearestDelta = delta;
     }
   }
-  const segments = arc.segments ?? [arc.points];
   const containingSegment = nearest ? segments.find((segment) => segment.includes(nearest)) : undefined;
-  if (!nearest || !containingSegment || nearestDelta > maximumTimeDeltaMs) return withIsolatedPoint();
+  if (!nearest || !containingSegment || nearestDelta !== 0) return withIsolatedPoint();
   if (containingSegment.length > 1 &&
     !canMoveConnectedVertex(containingSegment, nearest, candidate, timestampMilliseconds)) {
     return withIsolatedPoint();
@@ -170,8 +216,8 @@ export function alignTerrainArcToExactCandidate(
 }
 
 /**
- * 正確な地形線を優先し、取得中・一時失敗中は目安線を途切れさせず表示する。
- * 線が無くても、選択時刻に地形確認済みの候補点があれば単独で表示する。
+ * 地形が確認できた点・区間を優先する。選択時刻に確定点だけある場合は、
+ * 異なる高さ条件で計算した目安線を同時に表示しない。
  */
 export function selectTripodCandidateRiseSetArc(
   terrainArc: TripodCandidateRiseSetArc | undefined,
@@ -179,10 +225,9 @@ export function selectTripodCandidateRiseSetArc(
   candidate: TripodCandidate | undefined,
   timestampMilliseconds: number
 ): TripodCandidateRiseSetArc | null {
-  const arc = terrainArc ?? fallbackArc;
-  if (arc) return alignTerrainArcToExactCandidate(arc, candidate, timestampMilliseconds);
+  if (terrainArc) return alignTerrainArcToExactCandidate(terrainArc, candidate, timestampMilliseconds);
   if (!candidate || candidate.id === "polaris" || !isMappedTerrainCandidate(candidate) ||
-    !Number.isFinite(timestampMilliseconds)) return null;
+    !Number.isFinite(timestampMilliseconds)) return fallbackArc ?? null;
   const instant = new Date(timestampMilliseconds);
   const point = { ...candidate, timestampMilliseconds };
   return { id: candidate.id, riseAt: instant, setAt: instant, points: [point], segments: [[point]] };
@@ -250,17 +295,21 @@ function rayHeightAtRayDistance(geometry: SampleGeometry, rayDistanceMeters: num
   ) - geometry.radiusMeters;
 }
 
+type ProfileCrossing = {
+  rayDistanceMeters: number;
+  groundEllipsoidalHeightMeters: number;
+};
+
 type SampleOutcome =
   /** 視線がレンズの高さで地面に届いた。 */
   | {
       type: "hit";
-      rayDistanceMeters: number;
-      groundEllipsoidalHeightMeters: number;
+      nearCrossings: ProfileCrossing[];
       /** 被写体自身（始点）と三脚地点（終点）を除く途中地形が視線を横切る。 */
       terrainObstructed: boolean;
       /** 三脚候補地点から遮蔽地形までの概算直線距離。 */
       obstructionDistanceMeters?: number;
-    }
+    } & ProfileCrossing
   /** 検索上限まで視線が地面より上（候補は検索上限より遠い）。 */
   | { type: "beyond" }
   /** この時刻に候補は無い、または断面の範囲では判断できない。 */
@@ -284,7 +333,8 @@ export function terrainIntersectionForSample(
   let previousGround = Number.NaN;
   let lastError = Number.NaN;
   let lastGroundDistance = Number.NaN;
-  let hit: { rayDistanceMeters: number; groundEllipsoidalHeightMeters: number } | null = null;
+  let hit: ProfileCrossing | null = null;
+  const nearCrossings: ProfileCrossing[] = [];
   for (let index = 0; index < count; index += 1) {
     const groundDistance = section.distancesMeters[index];
     const ground = section.ellipsoidalHeightsMeters[index];
@@ -299,11 +349,12 @@ export function terrainIntersectionForSample(
     if (Number.isFinite(previousError) && (previousError === 0 || error === 0 || previousError * error < 0)) {
       const total = Math.abs(previousError) + Math.abs(error);
       const ratio = total > 0 ? Math.abs(previousError) / total : 0.5;
-      // 後から見つかった交点で上書きする（＝最も遠い交点が残る）。
-      hit = {
+      const next = {
         rayDistanceMeters: previousRayDistance + (rayDistance - previousRayDistance) * ratio,
         groundEllipsoidalHeightMeters: previousGround + (ground - previousGround) * ratio,
       };
+      if (hit && next.rayDistanceMeters - hit.rayDistanceMeters >= 0.5) nearCrossings.push(hit);
+      hit = next;
     }
     previousError = error;
     previousRayDistance = rayDistance;
@@ -336,6 +387,7 @@ export function terrainIntersectionForSample(
     return {
       type: "hit",
       ...hit,
+      nearCrossings,
       terrainObstructed: obstructionDistanceMeters !== undefined,
       ...(obstructionDistanceMeters !== undefined ? { obstructionDistanceMeters } : {}),
     };
@@ -431,6 +483,8 @@ function placePoint(
 
 export type BuildTerrainRiseSetArcOptions = {
   signal?: AbortSignal;
+  /** 近傍の先行表示だけ、未確認の方位を切れ目にして確認済み区間を残す。 */
+  allowMissingSections?: boolean;
   /** この件数の時刻を処理するごとに描画へ処理を譲る。0以下なら譲らない。 */
   yieldEverySamples?: number;
 };
@@ -451,6 +505,7 @@ export async function buildTerrainRiseSetArc(
   const { model } = timeline;
   const yieldEvery = options.yieldEverySamples ?? 24;
   const segments: TripodCandidateRiseSetArcPoint[][] = [];
+  const profileSeedAlternates = new Map<number, TripodCandidateRiseSetArcPoint[]>();
   let current: TripodCandidateRiseSetArcPoint[] = [];
   let previous: PlacedPoint | null = null;
   const closeSegment = (): void => {
@@ -480,12 +535,25 @@ export async function buildTerrainRiseSetArc(
       continue;
     }
     const section = lookup(terrainSectionBearing(sample.azimuthDegrees));
-    if (!section) return null;
+    if (!section) {
+      if (!options.allowMissingSections) return null;
+      closeSegment();
+      continue;
+    }
     const geometry = sampleGeometry(model, sample);
     const outcome = terrainIntersectionForSample(model, sample, section);
     if (!geometry || outcome.type === "none") { closeSegment(); continue; }
     const placed = placePoint(timeline, sample, outcome, geometry);
     if (!placed) { closeSegment(); continue; }
+    if (outcome.type === "hit" && outcome.nearCrossings.length > 0) {
+      const alternates = outcome.nearCrossings.flatMap((crossing) => {
+        const alternate = placePoint(timeline, sample, {
+          type: "hit", ...crossing, nearCrossings: [], terrainObstructed: false,
+        }, geometry);
+        return alternate ? [alternate.point] : [];
+      });
+      if (alternates.length) profileSeedAlternates.set(sample.timestampMilliseconds, alternates);
+    }
     if (previous && shouldBreakBetween(previous, placed, model)) closeSegment();
     current.push(placed.point);
     previous = placed;
@@ -507,5 +575,116 @@ export async function buildTerrainRiseSetArc(
     segments: visibleSegments,
     kind: "terrain",
     model,
+    ...(profileSeedAlternates.size > 0 ? { profileSeedAlternates } : {}),
   };
+}
+
+/** 方位別断面の交点を精密候補の入口として使い、確定座標から描画区間を作り直す。 */
+export async function confirmTerrainRiseSetArc(
+  coarse: TripodCandidateRiseSetArc,
+  input: {
+    selectedTime: number;
+    signal?: AbortSignal;
+    resolveWeather?: RefractionWeatherResolver;
+    cached?: Map<number, TripodCandidate>;
+    onProgress?: (arc: TripodCandidateRiseSetArc) => void;
+  },
+  confirmBatch = confirmTripodProfileCandidateBatch
+): Promise<{ arc: TripodCandidateRiseSetArc | null; complete: boolean }> {
+  const model = coarse.model;
+  if (!model || input.signal?.aborted) return { arc: null, complete: false };
+  const verified = input.cached ?? new Map<number, TripodCandidate>();
+  const coarseSegments = coarse.segments ?? [coarse.points];
+  const { profileSeedAlternates, ...confirmedArcBase } = coarse;
+
+  const createArc = (): TripodCandidateRiseSetArc | null => {
+    const segments: TripodCandidateRiseSetArcPoint[][] = [];
+    for (const original of coarseSegments) {
+      let segment: TripodCandidateRiseSetArcPoint[] = [];
+      let lastSeed: TripodCandidateRiseSetArcPoint | undefined;
+      for (const seed of original) {
+        const candidate = verified.get(seed.timestampMilliseconds);
+        if (!candidate) {
+          if (segment.length) segments.push(segment);
+          segment = [];
+          lastSeed = undefined;
+          continue;
+        }
+        const last = segment.at(-1);
+        if (last && lastSeed) {
+          const edge = calculateKarneyLineMetrics(lastSeed, seed).distanceMeters;
+          const realEdge = calculateKarneyLineMetrics(last, candidate).distanceMeters;
+          // 精密解が別の斜面へ飛んだ場合、断面が連続していても直線で結ばない。
+          if (realEdge > Math.max(80, edge * 2.5)) {
+            segments.push(segment);
+            segment = [];
+          }
+        }
+        segment.push({
+          ...candidate,
+          timestampMilliseconds: seed.timestampMilliseconds,
+          lineOfSightPossiblyObstructed: candidate.lineOfSightPossiblyObstructed ?? seed.lineOfSightPossiblyObstructed,
+          obstructionDistanceMeters: candidate.obstructionDistanceMeters ?? seed.obstructionDistanceMeters,
+        });
+        lastSeed = seed;
+      }
+      if (segment.length) segments.push(segment);
+    }
+    return segments.length ? { ...confirmedArcBase, points: segments.flat(), segments } : null;
+  };
+
+  const pending = coarse.points.filter((point) => point.distanceMeters < model.maxDistanceMeters &&
+    !verified.has(point.timestampMilliseconds))
+    .sort((a, b) => Math.abs(a.timestampMilliseconds - input.selectedTime) -
+      Math.abs(b.timestampMilliseconds - input.selectedTime));
+  const hypotheses = pending.flatMap((point) =>
+    [point, ...(profileSeedAlternates?.get(point.timestampMilliseconds) ?? [])]);
+  const remainingByTime = new Map(pending.map((point) => [
+    point.timestampMilliseconds, 1 + (profileSeedAlternates?.get(point.timestampMilliseconds)?.length ?? 0),
+  ]));
+  const farthestByTime = new Map<number, TripodCandidate>();
+  const batchSize = 12;
+  let changed = false;
+  let emptyBatches = 0;
+  for (let start = 0; start < hypotheses.length; start += batchSize) {
+    if (input.signal?.aborted) return { arc: null, complete: false };
+    const batch = hypotheses.slice(start, start + batchSize);
+    const results = await confirmBatch(batch, {
+      subject: model.subject,
+      lensCenterHeightMeters: model.lensCenterHeightMeters,
+      maxDistanceMeters: model.maxDistanceMeters,
+      calculationMode: model.calculationMode,
+      refractionWeather: model.refractionWeather,
+      resolveWeather: input.resolveWeather,
+      signal: input.signal,
+    });
+    if (input.signal?.aborted) return { arc: null, complete: false };
+    let count = 0;
+    for (const [index, seed] of batch.entries()) {
+      const result = results[index];
+      if (result?.solutionType === "aligned" && result.id === coarse.id && isMappedTerrainCandidate(result)) {
+        const prior = farthestByTime.get(seed.timestampMilliseconds);
+        if (!prior || result.distanceMeters > prior.distanceMeters) {
+          farthestByTime.set(seed.timestampMilliseconds, result);
+        }
+        count += 1;
+      }
+      const remaining = (remainingByTime.get(seed.timestampMilliseconds) ?? 1) - 1;
+      remainingByTime.set(seed.timestampMilliseconds, remaining);
+      const farthest = farthestByTime.get(seed.timestampMilliseconds);
+      if (!remaining && farthest) {
+        verified.set(seed.timestampMilliseconds, farthest);
+        changed = true;
+      }
+    }
+    if (changed && input.onProgress) {
+      const arc = createArc();
+      if (arc) input.onProgress(arc);
+      changed = false;
+    }
+    emptyBatches = count === 0 ? emptyBatches + 1 : 0;
+    // 通信障害等で何も確定しない場合は大量の追加取得を続けない。
+    if (emptyBatches >= 3 && start + batchSize < hypotheses.length) return { arc: createArc(), complete: false };
+  }
+  return { arc: createArc(), complete: true };
 }

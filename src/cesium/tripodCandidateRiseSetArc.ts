@@ -84,6 +84,8 @@ export type TripodCandidateRiseSetArc = {
   segments?: TripodCandidateRiseSetArcPoint[][];
   /** 選択時刻の確定点で、前後の線へ接続できない地点。表示時だけ追加する。 */
   isolatedPoints?: TripodCandidateRiseSetArcPoint[];
+  /** 精密確認前にだけ保持する、同時刻の別の地形交点。 */
+  profileSeedAlternates?: Map<number, TripodCandidateRiseSetArcPoint[]>;
   /** buildTripodCandidateRiseSetArc() が作った線だけが持つ。 */
   model?: RiseSetArcModel;
 };
@@ -251,6 +253,15 @@ function sampleAt(
           ? horizontal.altitudeDegrees
           : Number.NaN,
   };
+}
+
+export function sampleRiseSetArcAt(
+  timeline: RiseSetArcTimeline,
+  timestampMilliseconds: number
+): RiseSetArcSample | null {
+  if (timestampMilliseconds < timeline.riseAt.getTime() ||
+    timestampMilliseconds > timeline.setAt.getTime() || !Number.isFinite(timestampMilliseconds)) return null;
+  return sampleAt(timeline.id, timestampMilliseconds, timeline.model);
 }
 
 /**

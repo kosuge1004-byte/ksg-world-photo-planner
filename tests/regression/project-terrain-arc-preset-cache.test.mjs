@@ -100,6 +100,13 @@ test("単独の地形交点をプリセットに保存しても線は作らな�
   assert.deepEqual(restoreProjectTerrainArcs(snapshot, key)[0].segments, [points]);
 });
 
+test("旧版の断面近似線を精密候補線として復元しない", () => {
+  const key = projectTerrainArcContextKey(context());
+  const snapshot = createProjectTerrainArcSnapshot(key, [exactArc()]);
+  assert.ok(snapshot);
+  assert.deepEqual(restoreProjectTerrainArcs({ ...snapshot, version: 1 }, key), []);
+});
+
 test("確定線はIndexedDBでプリセットIDごとに永続化・削除できる", async () => {
   const projectId = "preset-terrain-line-test";
   const key = projectTerrainArcContextKey(context());

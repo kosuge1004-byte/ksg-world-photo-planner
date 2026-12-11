@@ -89,8 +89,9 @@ const TERRAIN_CACHE_DB = "ksg-world-photo-planner-terrain-v3";
 const TERRAIN_CACHE_STORE = "terrain";
 const TERRAIN_CACHE_MAX_AGE_MS = 90 * 24 * 60 * 60 * 1000;
 type TerrainCachedHeight = { height: number; geoidHeightMeters?: number; source?: TerrainDataSource };
-type TerrainSamplingOptions = {
+export type TerrainSamplingOptions = {
   allowWorldTerrainFallback?: boolean;
+  gsiPurpose?: GsiElevationRequestPurpose;
   onGeoidProgress?: (completed: number, total: number) => void;
 };
 const terrainHeightMemoryCache = new Map<string, TerrainCachedHeight>();
@@ -1154,14 +1155,17 @@ async function fetchRegionalGeoidHeights(
 export async function sampleWorldTerrain(
   points: Cartographic[],
   signal?: AbortSignal,
-  maximumDetail?: GsiMaximumDetail
+  maximumDetail?: GsiMaximumDetail,
+  options?: TerrainSamplingOptions
 ): Promise<Cartographic[]> {
   return sampleTerrainCached(
     points,
     maximumDetail
       ? points.map(() => maximumDetail)
       : undefined,
-    signal
+    signal,
+    "los-safe",
+    options
   );
 }
 
@@ -1396,9 +1400,9 @@ async function sampleTerrainWithGsiPriority(
   // private E-drive gatewayの最大12秒待ちを挟まない。明示的な高精度
   // 一括ダウンロード（World Terrain fallback禁止）だけ従来どおりgatewayを使う。
   // DEMソース優先順位・座標・補間・NoData判定は同じまま、待ち経路だけを分離する。
-  const gsiPurpose: GsiElevationRequestPurpose = options.allowWorldTerrainFallback === false
+  const gsiPurpose: GsiElevationRequestPurpose = options.gsiPurpose ?? (options.allowWorldTerrainFallback === false
     ? "bulk-download"
-    : "interactive";
+    : "interactive");
   const gsiSamples = await fetchGsiElevationsBatched(
     result,
     maximumDetails,

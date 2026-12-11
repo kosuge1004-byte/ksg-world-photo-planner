@@ -1,4 +1,5 @@
 import { createAbortError, isAbortError } from "../utils/runtimeErrors";
+import { withAbortableTimeout } from "../utils/abortableSemaphore";
 import {
   Cartesian3,
   Cartographic,
@@ -1229,6 +1230,12 @@ type TerrainSolution = {
   altitudeErrorDegrees: number;
 };
 
+type MappedWaterSurfaceKind = "none" | "river" | "sea-or-other-water";
+type PreparedTerrainProfileCandidate = {
+  solution: TerrainSolution;
+  waterSurfaceKind: MappedWaterSurfaceKind;
+};
+
 async function scanTerrainDistanceRange(
   subject: GroundPoint,
   bearingDegrees: number,
@@ -1939,7 +1946,8 @@ async function calculateOneCandidates(
   // 2026-09-01: 同上の理由でround-trip投影（画面内位置補正）に使わなく
   // なった。
   _viewCorrection?: CameraViewCorrection,
-  onPreliminaryCandidate?: (candidate: TripodCandidate) => void
+  onPreliminaryCandidate?: (candidate: TripodCandidate) => void,
+  preparedProfileCandidate?: PreparedTerrainProfileCandidate
 ): Promise<TripodCandidate[]> {
   const lensCenterHeightMeters = cameraSettings.lensCenterHeightMeters;
   if (point.altitudeDegrees <= 0.25) return [];
@@ -1973,6 +1981,7 @@ async function calculateOneCandidates(
   const rejectionReasons: Record<string, number> = {};
   const traceEvents: TripodSearchDiagnostics["perCelestialBody"][string]["traceEvents"] = [];
   const trace = (stage: string, detail: string) => {
+    if (preparedProfileCandidate) return;
     const elapsedMs = performance.now() - bodyStartedAt;
     traceEvents.push({ elapsedMs, stage, detail });
     recordLiveTraceEvent(point.label, elapsedMs, stage, detail);
@@ -2203,7 +2212,9 @@ async function calculateOneCandidates(
   // ECEF 3DレイとDEM地形の全交点へ戻す。Karney地表測地線や距離総当たりの
   // centerline solverを最終候補座標の生成器にはしない。ここで得た交点はseedであり、
   // 後段で候補地点自身の天体方向へ再収束し、1m最大詳細DEMと地点別ジオイドを通す。
-  const initialSolutions = (await scanRayTerrainIntersections(
+  const initialSolutions = preparedProfileCandidate
+    ? [preparedProfileCandidate.solution]
+    : (await scanRayTerrainIntersections(
     initialRay,
     lensCenterHeightMeters,
     terrainSampler,
@@ -2255,7 +2266,9 @@ async function calculateOneCandidates(
   // 河川・運河水面とみなし、細い山間河川の線形waterwayは0m化しない。
   let waterSurfaceKinds: Array<"none" | "river" | "sea-or-other-water"> =
     initialSolutions.map(() => "none");
-  {
+  if (preparedProfileCandidate) {
+    waterSurfaceKinds = [preparedProfileCandidate.waterSurfaceKind];
+  } else {
     const waterSurfaceStartedAt = performance.now();
     // 2026-09-05追記: このAPIは実機で数秒〜二十数秒かかることが確認されて
     // いる（河川陸地判定と同じ地理条件API）。検索全体を巻き込まないよう
@@ -2441,8 +2454,14 @@ async function calculateOneCandidates(
       if (!refinedRay) break;
       const span = Math.max(80, solution.distanceMeters * 0.18);
       const localRange: TripodDistanceRange = {
-        minMeters: Math.max(ABSOLUTE_MIN_DISTANCE_METERS, solution.distanceMeters - span),
-        maxMeters: Math.min(ABSOLUTE_MAX_DISTANCE_METERS, solution.distanceMeters + span),
+        minMeters: Math.max(
+          preparedProfileCandidate ? distanceRange?.minMeters ?? ABSOLUTE_MIN_DISTANCE_METERS : ABSOLUTE_MIN_DISTANCE_METERS,
+          solution.distanceMeters - span
+        ),
+        maxMeters: Math.min(
+          preparedProfileCandidate ? distanceRange?.maxMeters ?? ABSOLUTE_MAX_DISTANCE_METERS : ABSOLUTE_MAX_DISTANCE_METERS,
+          solution.distanceMeters + span
+        ),
       };
       // 前回の解が実際の交点（高さの差が収束しきい値以内）の時だけ近道を試す。前回の解が
       // 「交点は無いが最もレイに近い点」だった場合は、近くに交点がある見込みが無く、
@@ -2744,7 +2763,7 @@ async function calculateOneCandidates(
     }
   }
 
-  recordDiagnostics(point.label, {
+  if (!preparedProfileCandidate) recordDiagnostics(point.label, {
     initialSolutionCount: initialSolutions.length,
     convergedCount: unique.length,
     terrainRequestedPoints: terrainRequestedCount,
@@ -2774,6 +2793,84 @@ async function calculateOneCandidates(
   // 最遠の候補。診断（recordDiagnostics）には全件の情報をそのまま残し、
   // 「何件見つかって何件に絞ったか」を後から確認できるようにする。
   return unique.slice(0, 1);
+}
+
+type TripodProfileCandidateSeed = TripodCandidate & { timestampMilliseconds: number };
+
+/** 断面は探索の入口だけに使い、表示座標は通常の候補点と同じ再収束で確定する。 */
+export async function confirmTripodProfileCandidateBatch(
+  seeds: readonly TripodProfileCandidateSeed[],
+  input: {
+    subject: GroundPoint;
+    lensCenterHeightMeters: number;
+    maxDistanceMeters: number;
+    calculationMode: CalculationMode;
+    refractionWeather?: RefractionWeatherContext;
+    resolveWeather?: RefractionWeatherResolver;
+    signal?: AbortSignal;
+  },
+  sampleTerrain: TerrainSampler = (points, signal, detail) => sampleTripodSupportSurface(points, signal, detail, {
+    allowWorldTerrainFallback: false,
+    gsiPurpose: "interactive",
+  }),
+  classifyWater = fetchSiteContexts
+): Promise<Array<TripodCandidate | null>> {
+  if (seeds.length === 0) return [];
+  abortIfRequested(input.signal);
+  const confirmed: Array<TripodCandidate | null> = seeds.map(() => null);
+  const { subject, lensCenterHeightMeters, calculationMode } = input;
+  const observer = withLensCenterHeight(subject, lensCenterHeightMeters);
+  const weatherByLocation = new Map<string, Promise<RefractionWeatherContext | undefined>>();
+  const weatherResolver = input.resolveWeather && ((point: GroundPoint, signal?: AbortSignal) => {
+    const key = `${Math.round(point.latitude * 20)}:${Math.round(point.longitude * 20)}`;
+    let entry = weatherByLocation.get(key);
+    if (!entry) {
+      entry = input.resolveWeather!(point, signal);
+      weatherByLocation.set(key, entry);
+    }
+    return entry;
+  });
+  try {
+    await withAbortableTimeout(async (signal) => {
+      const points = seeds.map((seed) => Cartographic.fromDegrees(seed.longitude, seed.latitude));
+      const terrain = await sampleTerrain(points, signal, "1m");
+      abortIfRequested(signal);
+      // 水面判定を時刻ごとに送らず、このバッチの候補座標をまとめて判定する。
+      const wet = await withAbortableTimeout(
+        (waterSignal) => classifyWater([...seeds], waterSignal, false, "water-only"),
+        5_000, "候補線の水面判定がタイムアウトしました", signal
+      ).catch(() => []);
+      abortIfRequested(signal);
+      await Promise.allSettled(seeds.map(async (seed, index) => {
+        const cartographic = terrain[index];
+        if (!cartographic || !Number.isFinite(cartographic.height) ||
+          isLowPrecisionFallbackTerrainSample(cartographic) ||
+          !Number.isFinite(geoidHeightMetersForTerrainSample(cartographic))) return;
+        const date = new Date(seed.timestampMilliseconds);
+        const horizontal = calculateCelestialHorizontalCoordinates(
+          seed.id, date, observer, calculationMode, input.refractionWeather
+        );
+        const candidate = await calculateOneCandidates(
+          subject, {
+            id: seed.id, label: seed.label, ...horizontal,
+            xPercent: 50, yPercent: 50, inFront: true, visibleInFrame: false,
+          },
+          { focalLengthMm: 24, lensCenterHeightMeters }, 3 / 2, date, calculationMode,
+          sampleTerrain, signal,
+          { minMeters: ABSOLUTE_MIN_DISTANCE_METERS, maxMeters: input.maxDistanceMeters },
+          undefined, input.refractionWeather, weatherResolver, false, undefined, undefined, undefined,
+          {
+            solution: { cartographic, distanceMeters: seed.distanceMeters, altitudeErrorDegrees: 0 },
+            waterSurfaceKind: wet[index]?.waterSurfaceKind ?? "none",
+          }
+        );
+        if (!signal.aborted) confirmed[index] = candidate[0] ?? null;
+      }));
+    }, 12_000, "候補線の地形確認がタイムアウトしました", input.signal);
+  } catch (error) {
+    if (input.signal?.aborted) throw input.signal.reason ?? error;
+  }
+  return confirmed;
 }
 
 export async function calculateTripodCandidates(

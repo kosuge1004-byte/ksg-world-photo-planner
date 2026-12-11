@@ -27,6 +27,7 @@ globalThis.fetch = async (input, init) => {
 
 import {
   calculateTripodCandidates,
+  confirmTripodProfileCandidateBatch,
   buildCelestialBackwardRay,
   buildCandidateGroundPoint,
   rayCartographicAtDistance,
@@ -181,6 +182,29 @@ test("tripod candidate round-trip: candidate reproduces subject/celestial alignm
     Math.abs(subjectElevation - finalHorizontal.altitudeDegrees) < 0.01,
     "候補地点から見た被写体の仰角は天体高度と一致するべき"
   );
+
+  // 赤線は15m離れた地形断面の初期値から、通常の三脚候補と同じ精密解へ収束する。
+  const profilePoint = rayCartographicAtDistance(ray, 515);
+  const seed = {
+    ...candidate,
+    latitude: CesiumMath.toDegrees(profilePoint.latitude),
+    longitude: CesiumMath.toDegrees(profilePoint.longitude),
+    distanceMeters: 515,
+    timestampMilliseconds: DATE.getTime(),
+  };
+  const [lineVertex] = await confirmTripodProfileCandidateBatch([seed], {
+    subject: SUBJECT,
+    lensCenterHeightMeters: CAMERA.lensCenterHeightMeters,
+    maxDistanceMeters: 1000,
+    calculationMode: CALCULATION_MODE,
+  }, async (points) => {
+    const terrain = await terrainSampler(points);
+    for (const sample of terrain) __setGeoidHeightForTesting(sample, 39.5);
+    return terrain;
+  }, async () => []);
+  assert.ok(lineVertex, "赤線の頂点も精密判定を通る");
+  assert.equal(lineVertex.solutionType, "aligned");
+  assert.ok(calculateKarneyLineMetrics(candidate, lineVertex).distanceMeters < 0.1);
 });
 
 test("tripod candidate progress: preliminary display does not wait for weather I/O and final body results arrive before the aggregate return", async () => {

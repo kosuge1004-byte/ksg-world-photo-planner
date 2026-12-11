@@ -14,13 +14,16 @@ import {
 import {
   alignTerrainArcToExactCandidate,
   buildTerrainRiseSetArc,
+  confirmTerrainRiseSetArc,
   farthestTripodCandidatesByBody,
   requiredTerrainBearings,
   selectTripodCandidateRiseSetArc,
   terrainIntersectionForSample,
+  terrainArcWindow,
   terrainSectionBearing,
 } from "../../src/cesium/tripodCandidateTerrainArc.ts";
 import { updateTripodCandidateEntities } from "../../src/cesium/tripodCandidateEntities.ts";
+import { __setGeoidHeightForTesting } from "../../src/cesium/worldTerrain.ts";
 import {
   buildCelestialBackwardRay,
   rayCartographicAtDistance,
@@ -28,6 +31,7 @@ import {
 import { calculateKarneyLineMetrics } from "../../src/geodesy/karneyGeodesic.ts";
 import { fetchStaticPrecomputedTerrainProfile } from "../../src/cache/bearingProfileBatchClient.ts";
 import {
+  loadInteractiveTerrainWindow,
   loadTerrainSectionLookup,
   resetTerrainSectionMemoryForTests,
   terrainSectionSourcesFor,
@@ -121,7 +125,7 @@ test("guide-line ground references never confuse geoid separation with ellipsoid
 test("the selected exact candidate is the single displayed point and lies on the terrain line", async () => {
   const app = await readFile(new URL("../../src/App.tsx", import.meta.url), "utf8");
   assert.match(app, /selectTripodCandidateRiseSetArc\([\s\S]*?fallbackArcs\.get\(id\),[\s\S]*?exactCandidates\.get\(id\),[\s\S]*?selectedDate\.getTime\(\)/);
-  assert.match(app, /farthestTripodCandidatesByBody\(tripodCandidates\)/);
+  assert.match(app, /farthestTripodCandidatesByBody\(tripodCandidates\.filter/);
   const candidates = farthestTripodCandidatesByBody([
     { id: "moon", label: "月", latitude: 35, longitude: 136, height: 10, distanceMeters: 100 },
     { id: "moon", label: "月", latitude: 35.1, longitude: 136.1, height: 20, distanceMeters: 300 },
@@ -151,8 +155,9 @@ test("the selected exact candidate is the single displayed point and lies on the
   const selectedFallback = selectTripodCandidateRiseSetArc(
     undefined, flat, flatExact, flatTarget.timestampMilliseconds
   );
-  assert.ok(selectedFallback, "exact terrain取得待ちでも目安線を返す");
-  assert.equal(selectedFallback.points, flat.points, "目安線の頂点を移動しない");
+  assert.ok(selectedFallback, "exact terrain取得待ちでも確定した候補点を返す");
+  assert.deepEqual(riseSetArcSegments(selectedFallback), [], "確定点と平地の目安線を並べない");
+  assert.equal(selectTripodCandidateRiseSetArc(undefined, flat, undefined, flatTarget.timestampMilliseconds), flat);
   assert.deepEqual(riseSetArcIsolatedPoints(selectedFallback), [flatExact]);
   assert.equal(
     selectTripodCandidateRiseSetArc(terrain, flat, exact, target.timestampMilliseconds).kind,
@@ -189,7 +194,7 @@ test("1851m moon candidate stays a red dot and cannot make the Matsuyama guide t
   assert.equal(Math.round(nearest.distanceMeters), 265);
   const point = { ...candidate, timestampMilliseconds: time };
   const result = selectTripodCandidateRiseSetArc(undefined, flat, candidate, time);
-  assert.deepEqual(riseSetArcSegments(result), riseSetArcSegments(flat));
+  assert.deepEqual(riseSetArcSegments(result), [], "松山城の確定点に平地の目安線を重ねない");
   assert.deepEqual(riseSetArcIsolatedPoints(result), [point]);
 
   const terrain = { ...flat, kind: "terrain" };
@@ -214,6 +219,43 @@ test("1851m moon candidate stays a red dot and cannot make the Matsuyama guide t
   assert.ok(entities.values[0].point.color.getValue().equals(Color.fromCssColorString("#ff2a2a")));
 });
 
+test("the selected minute terrain window uses exact bearings and never joins across a missing section", async () => {
+  const timeline = buildRiseSetArcTimeline({ ...day, sampleMinutes: 2 });
+  const middle = timeline.model.samples.findIndex((sample) => sample.rayAltitudeDegrees > 15);
+  assert.ok(middle > 2);
+  const selectedTime = timeline.model.samples[middle].timestampMilliseconds + 21_000;
+  const nearby = terrainArcWindow(timeline, selectedTime);
+  assert.equal(nearby.model.samples.length, 5);
+  assert.equal(nearby.model.samples[2].timestampMilliseconds, selectedTime);
+  assert.ok(nearby.model.samples[1].timestampMilliseconds < selectedTime);
+  assert.ok(nearby.model.samples[3].timestampMilliseconds > selectedTime);
+  const bearings = nearby.model.samples.map((sample) => terrainSectionBearing(sample.azimuthDegrees));
+  let requests = 0;
+  const sectionLookup = await loadInteractiveTerrainWindow(subject, MAX, bearings, undefined,
+    async (points, _signal, detail, options) => {
+      const index = requests++;
+      assert.equal(detail, "1m");
+      assert.equal(options.allowWorldTerrainFallback, false);
+      assert.equal(options.gsiPurpose, "interactive");
+      if (index === 2) throw new Error("この方位の地形通信だけ失敗");
+      for (const point of points) {
+        point.height = GROUND;
+        __setGeoidHeightForTesting(point, 37);
+      }
+      return points;
+    });
+  assert.equal(requests, 5);
+  assert.ok(sectionLookup);
+  assert.equal(sectionLookup(bearings[2]), null);
+  assert.equal(await buildTerrainRiseSetArc(nearby, sectionLookup, { yieldEverySamples: 0 }), null);
+  const confirmed = await buildTerrainRiseSetArc(nearby, sectionLookup,
+    { yieldEverySamples: 0, allowMissingSections: true });
+  assert.ok(confirmed);
+  assert.deepEqual(riseSetArcSegments(confirmed).map((segment) => segment.length), [2, 2]);
+  assert.equal(await loadInteractiveTerrainWindow(subject, 100_000, bearings, undefined,
+    async () => assert.fail("上限を超える直接取得をしない")), null);
+});
+
 test("a single real DEM intersection remains a point without a guide line", async () => {
   const timeline = buildRiseSetArcTimeline({ ...day, sampleMinutes: 2 });
   const valid = timeline.model.samples.filter((sample) => sample.rayAltitudeDegrees > 10);
@@ -226,6 +268,63 @@ test("a single real DEM intersection remains a point without a guide line", asyn
   const points = riseSetArcIsolatedPoints(arc);
   assert.equal(points.length, 1);
   assert.equal(points[0].timestampMilliseconds, timeline.model.samples[1].timestampMilliseconds);
+});
+
+test("confirmed line uses only shared-solver outputs and preserves the exact selected timestamp", async () => {
+  const timeline = buildRiseSetArcTimeline({ ...day, sampleMinutes: 2 });
+  const sampleStart = timeline.model.samples.findIndex((sample) => sample.rayAltitudeDegrees > 12);
+  timeline.model.samples = timeline.model.samples.slice(sampleStart, sampleStart + 5);
+  const seeds = await buildTerrainRiseSetArc(timeline, () => section(() => GROUND), { yieldEverySamples: 0 });
+  assert.ok(seeds);
+  const omittedTime = seeds.points[2].timestampMilliseconds;
+  let attempts = 0;
+  const { arc } = await confirmTerrainRiseSetArc(seeds, {
+    selectedTime: omittedTime,
+  }, async (batch) => {
+    attempts += 1;
+    assert.equal(batch[0].timestampMilliseconds, omittedTime);
+    return batch.map((point) => point.timestampMilliseconds === omittedTime ? null :
+      { ...point, height: point.height + 0.1, solutionType: "aligned" });
+  });
+  assert.equal(attempts, 1);
+  assert.ok(arc);
+  assert.deepEqual(riseSetArcSegments(arc).map((part) => part.length), [2, 2]);
+  assert.ok(arc.points.every((point) => point.solutionType === "aligned"));
+  const [before, after] = arc.segments[0];
+  const exactTime = (before.timestampMilliseconds + after.timestampMilliseconds) / 2;
+  const candidate = {
+    ...before,
+    latitude: (before.latitude + after.latitude) / 2,
+    longitude: (before.longitude + after.longitude) / 2,
+  };
+  const selected = alignTerrainArcToExactCandidate(arc, candidate, exactTime);
+  assert.deepEqual(selected.segments[0].map((point) => point.timestampMilliseconds),
+    [before.timestampMilliseconds, exactTime, after.timestampMilliseconds]);
+  assert.equal(selected.segments[0][1].longitude, candidate.longitude);
+  assert.equal(selected.segments[0][0], before, "前後の候補を動かさない");
+  assert.equal(selected.segments[0][2], after, "前後の候補を動かさない");
+  const separate = alignTerrainArcToExactCandidate(arc, candidate, omittedTime);
+  assert.deepEqual(riseSetArcSegments(separate), riseSetArcSegments(arc));
+  assert.equal(riseSetArcIsolatedPoints(separate)[0].timestampMilliseconds, omittedTime);
+});
+
+test("verified line selects the farthest candidate after all same-time crossings are confirmed", async () => {
+  const timeline = buildRiseSetArcTimeline({ ...day, sampleMinutes: 2 });
+  const seeds = await buildTerrainRiseSetArc(timeline, () => section(() => GROUND), { yieldEverySamples: 0 });
+  const [seed] = seeds.points.filter((point) => point.distanceMeters < MAX);
+  assert.ok(seed);
+  const alternate = { ...seed, distanceMeters: seed.distanceMeters - 70 };
+  const singleTime = {
+    ...seeds, points: [seed], segments: [[seed]],
+    profileSeedAlternates: new Map([[seed.timestampMilliseconds, [alternate]]]),
+  };
+  const { arc } = await confirmTerrainRiseSetArc(singleTime, { selectedTime: seed.timestampMilliseconds },
+    async (batch) => {
+      assert.deepEqual(batch.map((point) => point.distanceMeters), [seed.distanceMeters, alternate.distanceMeters]);
+      return [{ ...seed, distanceMeters: seed.distanceMeters - 100, solutionType: "aligned" },
+        { ...alternate, solutionType: "aligned" }];
+    });
+  assert.equal(riseSetArcIsolatedPoints(arc)[0].distanceMeters, alternate.distanceMeters);
 });
 
 test("on perfectly level ground the terrain line coincides with the level-ground guide", async () => {
@@ -613,8 +712,8 @@ test("app wiring: exact terrain line, exact candidate anchor, and no rounded fal
   const map2d = await readFile(new URL("../../src/components/Map2DOverlay.tsx", import.meta.url), "utf8");
   const entities = await readFile(new URL("../../src/cesium/tripodCandidateEntities.ts", import.meta.url), "utf8");
   const css = await readFile(new URL("../../src/App.css", import.meta.url), "utf8");
-  // 正確な断面が取得待ち・一時失敗でも目安線を途切れさせず、裏で自動再試行する。
-  assert.match(app, /fallbackArcs\.get\(id\)/);
+  // 候補点の確定後は平地の目安線を外し、実測地形を先行表示しながら全範囲を自動再試行する。
+  assert.match(app, /hasConfirmedCandidate \? undefined : fallbackArcs\.get\(id\)/);
   assert.match(app, /setTerrainArcRetrySequence/);
   assert.match(app, /retryDelaysMs = \[5_000, 15_000, 60_000, 300_000\]/);
   // ダウンロードの完了・更新・削除で読み直す（＝自動で切り替わる）。
@@ -627,16 +726,23 @@ test("app wiring: exact terrain line, exact candidate anchor, and no rounded fal
   assert.match(app, /maxDistanceMeters: request\.maxDistanceMeters,[\s\S]*?bearings: requiredTerrainBearings/);
   assert.match(app, /const ids = prioritizedRiseSetCandidateBodyIds\(priorityId\);/);
   assert.match(app, /if \(arc\) arcs\[id\] = arc;[\s\S]*?completed\[id\] = true;[\s\S]*?publish\(\);/);
-  assert.match(app, /id !== request\.priorityId &&[\s\S]*?tripodCandidateCalculationStatus === "calculating"/);
+  assert.match(app, /id !== request\.priorityId && foregroundTripodStatusRef\.current === "calculating"/);
+  assert.match(app, /terrainArcWindow\(timeline,[\s\S]*?loadInteractiveTerrainWindow\([\s\S]*?previews\[id\] = preview;[\s\S]*?bearings: requiredTerrainBearings\(timeline\)/);
+  assert.match(app, /result\.arcs\[id\] \?\? result\.previews\[id\]/);
+  assert.doesNotMatch(app, /createProjectTerrainArcSnapshot\([^;]*terrainArcResult\.previews/);
   assert.match(app, /terrainArcRequest\.ids\.flatMap\(\(id\) => \{\s*if \(!celestialVisibility\[id\]\) return \[\];/);
   assert.match(app, /function commitManuallyPlacedSubject[\s\S]*?lastConfirmedTripodCandidatesRef\.current = \[\];[\s\S]*?setTripodCandidates\(\[\]\);/);
   assert.equal((app.match(/commitManuallyPlacedSubject\(point\);/g) ?? []).length, 3);
-  // ドラッグ中の仮の候補点は、地表に沿った距離で写す（直線距離をそのまま使わない）。
-  assert.match(app, /groundDistanceMeters = calculateKarneyLineMetrics\([\s\S]*?\)\.distanceMeters;[\s\S]*?calculateKarneyDestinationPoint\([\s\S]*?groundDistanceMeters\s*\)/);
+  // ドラッグ中も古い候補を新しい方位へ再投影せず、現在時刻の解だけを表示する。
+  assert.doesNotMatch(app, /calculateKarneyDestinationPoint/);
+  assert.match(app, /const displayedTripodCandidates = useMemo\(\(\) =>[\s\S]*?tripodCandidateContexts\.current\.get\(candidate\)[\s\S]*?context\.timestampMilliseconds === selectedDate\.getTime\(\)[\s\S]*?context\.maxDistanceMeters === precisionSettings\.tripodSearchMaxDistanceMeters/);
   // 区間ごとに描き、標高を加味した線は実線・目安の線は破線。
   assert.match(map2d, /riseSetArcSegments\(arc\)/);
   assert.match(map2d, /<circle[\s\S]*className="map-tripod-isolated-point"/);
-  assert.match(app, /timelineInteracting \? \[\] : displayedTripodCandidates\.filter/);
+  assert.match(app, /alignTripodSearchBaseLines\(tripodSearchBaseLines, displayedTripodCandidates\)/);
+  assert.match(app, /confirmTerrainRiseSetArc\(seedArc, previewOptions\)/);
+  assert.match(app, /const verified = seedArc \? await confirmTerrainRiseSetArc/);
+  assert.match(map2d, /line\.confirmedAnchor \?\? localDirectionCoordinate/);
   assert.match(map2d, /"map-tripod-rise-set-arc terrain"/);
   assert.match(css, /\.map-tripod-rise-set-arc\.terrain\s*\{[\s\S]*?stroke-dasharray:\s*none;/);
   assert.match(entities, /riseSetArcSegments\(arc\)/);

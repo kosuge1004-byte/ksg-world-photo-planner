@@ -81,7 +81,7 @@ export function DisplayGuide({ onClose }: Props) {
           天体の出から入までの各時刻について、標高を含めて計算できた三脚候補点を結んだ線です。尾根などで解が途切れる区間は線も分かれます。
         </GuideRow>
         <GuideRow sample="line-candidate-estimate" title="赤の細い破線（三脚候補線・目安）">
-          地面を平らと仮定した暫定の候補線です。標高計算済みの実線がある場合は実線を優先してください。
+          地面を平らと仮定した暫定の候補線です。選択時刻の候補が地形で確定すると、確認できた線または点の表示に切り替わります。
         </GuideRow>
         <GuideRow sample="line-sight" title="白の破線（3D地図のみ）">
           被写体の正式位置と、三脚のカメラレンズ中心を空間上で結ぶ視線です。
