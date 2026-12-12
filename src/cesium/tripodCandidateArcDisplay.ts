@@ -3,10 +3,34 @@ import {
   riseSetArcIsolatedPoints,
   riseSetArcSegments,
   tripodCandidatePositionKey,
+  type RiseSetArcTimeline,
   type TripodCandidateRiseSetArc,
   type TripodCandidateRiseSetArcPoint,
 } from "./tripodCandidateRiseSetArc";
+import { buildExactTripodTrackArc } from "./tripodCandidateExactTrack";
 import { alignTerrainArcToExactCandidate, selectTripodCandidateRiseSetArc } from "./tripodCandidateTerrainArc";
+
+/** 描画中の時刻は、前景探索で確定した実座標を優先する。 */
+export function buildDisplayedExactTripodTrack(
+  timeline: RiseSetArcTimeline | undefined,
+  storedArc: TripodCandidateRiseSetArc | undefined,
+  resolved: ReadonlyMap<number, TripodCandidate | null> | undefined,
+  candidate: TripodCandidate | undefined,
+  timestamp: number
+): TripodCandidateRiseSetArc | null {
+  const terrainArc = storedArc?.kind === "terrain" ? storedArc : undefined;
+  if (candidate?.solutionType !== "aligned") return terrainArc ?? null;
+  if (terrainArc && (!resolved || !timeline)) {
+    return alignTerrainArcToExactCandidate(terrainArc, candidate, timestamp);
+  }
+  const points = new Map(resolved);
+  points.set(timestamp, candidate);
+  const exactArc = timeline && buildExactTripodTrackArc(timeline, points);
+  if (exactArc?.points.some((point) => point.timestampMilliseconds === timestamp)) return exactArc;
+  const isolated = selectTripodCandidateRiseSetArc(undefined, undefined, candidate, timestamp);
+  if (exactArc) return { ...exactArc, isolatedPoints: isolated?.points };
+  return isolated ? { ...isolated, kind: "terrain" } : null;
+}
 
 type ArcPoint = TripodCandidateRiseSetArcPoint;
 type ArcSegment = ArcPoint[];

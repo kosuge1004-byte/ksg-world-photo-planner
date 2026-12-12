@@ -19,10 +19,17 @@ import {
   fetchStaticPrecomputedTerrainProfile,
   type StaticPrecomputedTerrainProfile,
 } from "./bearingProfileBatchClient";
-import { listDownloadedSpotData } from "./downloadedSpotData";
+import { listDownloadedSpotData, type DownloadedSpotDataRecord } from "./downloadedSpotData";
 import { getBearingProfilesMany, roundCameraHeightForCacheKey } from "./tripodBearingProfileCache";
 import { isBearingProfileEnabled } from "./tripodBearingProfileManager";
 import { localDemExactBearingBatchLimit } from "../../server/localDemProfileLimits.ts";
+
+/** 地形を保存し直したとき、保存済みの候補線も同じ地形版として再利用しない。 */
+export function tripodTerrainDataRevision(
+  record: Pick<DownloadedSpotDataRecord, "status" | "profilePoints" | "downloadedAtIso"> | undefined
+): string {
+  return record ? `${record.status}:${record.profilePoints}:${record.downloadedAtIso}` : "none";
+}
 
 /**
  * 2026-10-08: 三脚候補線（標高を加味した線）に使う地形の断面の読み込み。

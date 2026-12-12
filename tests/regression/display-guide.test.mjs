@@ -17,7 +17,7 @@ test("hamburger menu opens one exclusive display guide and closes it with every 
   assert.match(topBar, /<DisplayGuide onClose=\{\(\) => setDisplayGuideOpen\(false\)\} \/>/);
 });
 
-test("display guide covers every main-screen visual family and distinguishes exact, provisional and verified results", () => {
+test("display guide covers every main-screen visual family and describes the exact progressive candidate line", () => {
   const guide = read("src/components/DisplayGuide.tsx");
   const required = [
     "黄橙の破線（太陽）",
@@ -25,7 +25,6 @@ test("display guide covers every main-screen visual family and distinguishes exa
     "薄白／桃紫の破線（天の川）",
     "紫の破線（北極星）",
     "赤の細い実線（三脚候補線・確定）",
-    "赤の細い破線（三脚候補線・目安）",
     "白の破線（3D地図のみ）",
     "赤いピン（被写体）",
     "青いピン（三脚）",
@@ -41,6 +40,9 @@ test("display guide covers every main-screen visual family and distinguishes exa
   for (const text of required) {
     assert.ok(guide.includes(text), `display guide is missing: ${text}`);
   }
+  assert.match(guide, /各時刻で精密計算した三脚候補点を結ぶ線/);
+  assert.match(guide, /選択時刻の周辺から、確定した区間が順に表示されます/);
+  assert.doesNotMatch(guide, /三脚候補線・目安/);
 });
 
 test("the guide and 3D settings describe DEM calculation and visual-only Google geometry", () => {

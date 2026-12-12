@@ -170,6 +170,8 @@ export class TerrainDataUnavailableError extends Error {
   }
 }
 
+const TERRAIN_FAILURE_RATIO_THRESHOLD = 0.5;
+
 /**
  * 「なぜ遅いのか／なぜ候補が見つからないのか」を、コードを読んだり
  * DevToolsを開いたりせずに確認できるようにするための、直近1回分の
@@ -1947,10 +1949,12 @@ async function calculateOneCandidates(
   // なった。
   _viewCorrection?: CameraViewCorrection,
   onPreliminaryCandidate?: (candidate: TripodCandidate) => void,
-  preparedProfileCandidate?: PreparedTerrainProfileCandidate
+  preparedProfileCandidate?: PreparedTerrainProfileCandidate,
+  isTrackCalculation = false
 ): Promise<TripodCandidate[]> {
   const lensCenterHeightMeters = cameraSettings.lensCenterHeightMeters;
   if (point.altitudeDegrees <= 0.25) return [];
+  const shouldRecordDiagnostics = !preparedProfileCandidate && !isTrackCalculation;
 
   // この天体単独の地形取得成否を集計する（診断表示用）。外側の
   // outerTerrainSampler（instrumentedTerrainSampler）が担う全天体合算の
@@ -1981,7 +1985,7 @@ async function calculateOneCandidates(
   const rejectionReasons: Record<string, number> = {};
   const traceEvents: TripodSearchDiagnostics["perCelestialBody"][string]["traceEvents"] = [];
   const trace = (stage: string, detail: string) => {
-    if (preparedProfileCandidate) return;
+    if (!shouldRecordDiagnostics) return;
     const elapsedMs = performance.now() - bodyStartedAt;
     traceEvents.push({ elapsedMs, stage, detail });
     recordLiveTraceEvent(point.label, elapsedMs, stage, detail);
@@ -1989,6 +1993,7 @@ async function calculateOneCandidates(
   trace("body:start", `date=${date.toISOString()} focal=${cameraSettings.focalLengthMm}mm cameraHeight=${lensCenterHeightMeters}m mode=${calculationMode}`);
   const finalEvaluations: TripodSearchDiagnostics["perCelestialBody"][string]["finalEvaluations"] = [];
   const reject = (reason: string, evaluation?: Partial<TripodSearchDiagnostics["perCelestialBody"][string]["finalEvaluations"][number]>) => {
+    if (!shouldRecordDiagnostics) return;
     rejectionReasons[reason] = (rejectionReasons[reason] ?? 0) + 1;
     finalEvaluations.push({
       distanceMeters: evaluation?.distanceMeters ?? null,
@@ -2016,6 +2021,7 @@ async function calculateOneCandidates(
   // rejectionReasonsのカウントには加算しない（実際には棄却されていない
   // ため）。
   const recordConfirmed = (evaluation: Partial<TripodSearchDiagnostics["perCelestialBody"][string]["finalEvaluations"][number]>) => {
+    if (!shouldRecordDiagnostics) return;
     finalEvaluations.push({
       distanceMeters: evaluation.distanceMeters ?? null,
       reason: "confirmed-aligned",
@@ -2039,15 +2045,21 @@ async function calculateOneCandidates(
       const elapsed = performance.now() - startedAt;
       terrainRoundTripCount += 1;
       terrainRoundTripTotalMs += elapsed;
-      terrainRequestedCount += result.length;
+      terrainRequestedCount += isTrackCalculation ? samplePoints.length : result.length;
       const failed = result.filter((sample) => !sample || !Number.isFinite(sample.height)).length;
-      terrainFailedCount += failed;
+      terrainFailedCount += failed + (isTrackCalculation ? Math.max(0, samplePoints.length - result.length) : 0);
       trace("terrain:end", `#${callNo} returned=${result.length} failed=${failed} elapsed=${elapsed.toFixed(1)}ms`);
       return result;
     } catch (error) {
       const e = error instanceof Error ? error : new Error(String(error));
       trace("terrain:error", `#${callNo} ${e.name}: ${e.message} elapsed=${(performance.now() - startedAt).toFixed(1)}ms`);
       throw error;
+    }
+  };
+  const rejectMissingTrackTerrain = () => {
+    if (isTrackCalculation && terrainRequestedCount > 0 &&
+      terrainFailedCount / terrainRequestedCount >= TERRAIN_FAILURE_RATIO_THRESHOLD) {
+      throw new TerrainDataUnavailableError(terrainFailedCount / terrainRequestedCount);
     }
   };
 
@@ -2160,7 +2172,7 @@ async function calculateOneCandidates(
   // 被写体と天体が一致しているのに候補計算では約2.2°ずれる問題について、
   // 高さ基準・ECEF・曲率・地表屈折・天体大気差・気象のどの段で初めて差が
   // 発生するかを1回の実機ログから特定できる。
-  if (initialDirectionObserver) {
+  if (shouldRecordDiagnostics && initialDirectionObserver) {
     try {
       lastPhysicsAudits.push(buildTripodPhysicsAudit(
         subject,
@@ -2222,12 +2234,13 @@ async function calculateOneCandidates(
     distanceRange,
     searchProfile,
     directSeedDistance ?? searchProfile?.preferredDistanceMeters,
-    true
+    shouldRecordDiagnostics
   ));
 
   initialScanMs += performance.now() - initialScanStartedAt;
   if (initialSolutions.length === 0) {
-    recordDiagnostics(point.label, {
+    rejectMissingTrackTerrain();
+    if (shouldRecordDiagnostics) recordDiagnostics(point.label, {
       initialSolutionCount: 0,
       convergedCount: 0,
       terrainRequestedPoints: terrainRequestedCount,
@@ -2304,7 +2317,9 @@ async function calculateOneCandidates(
       trace("water-surface:fallback", `error=${String(error)} elapsed=${(performance.now() - waterSurfaceStartedAt).toFixed(1)}ms`);
       // 水面判定の時間枠超過・API障害は候補計算全体を失敗させない。
       // water-onlyは共有要求を使わないため、abort時に実fetchも停止する。
-      console.warn(`[tripod-candidate] ${point.label}: OSM水面判定を打ち切り通常地形で継続`, error);
+      if (shouldRecordDiagnostics) {
+        console.warn(`[tripod-candidate] ${point.label}: OSM水面判定を打ち切り通常地形で継続`, error);
+      }
     } finally {
       clearTimeout(waterSurfaceTimeoutId);
       signal?.removeEventListener("abort", forwardWaterAbort);
@@ -2318,6 +2333,7 @@ async function calculateOneCandidates(
     )
   );
   const converged: TripodCandidate[] = [];
+  const failedTrackIntersections: unknown[] = [];
   // 2026-08-29追記: 各初期交点候補（initialSolutions[index]）が最終的に
   // どうなったかを、reject()を経由しない失敗（Promise.allSettledの
   // rejected）も含めて1件ずつ記録する。
@@ -2342,12 +2358,19 @@ async function calculateOneCandidates(
       });
     } else if (result.status === "rejected") {
       if (isAbortError(result.reason)) throw result.reason;
-      console.warn(`[tripod-candidate] ${point.label}: 交点候補の処理に失敗`, result.reason);
+      if (isTrackCalculation) failedTrackIntersections.push(result.reason);
+      else console.warn(`[tripod-candidate] ${point.label}: 交点候補の処理に失敗`, result.reason);
       intersectionOutcomes.push({
         initialDistanceMeters,
         outcome: "processing-failed",
         finalDistanceMeters: null,
       });
+    }
+  }
+  if (converged.length === 0) {
+    rejectMissingTrackTerrain();
+    if (failedTrackIntersections.length > 0) {
+      throw new AggregateError(failedTrackIntersections, "三脚候補線の地点確認に失敗しました");
     }
   }
 
@@ -2372,7 +2395,7 @@ async function calculateOneCandidates(
     try {
       return await processInitialSolutionInner(initialSolution, mappedWaterSurfaceKind);
     } catch (error) {
-      if (isAbortError(error)) throw error;
+      if (isAbortError(error) || isTrackCalculation) throw error;
       reject("processing-exception", {
         distanceMeters: initialSolution.distanceMeters,
       });
@@ -2561,6 +2584,7 @@ async function calculateOneCandidates(
         altitudeErrorDegrees: finalAltitudeError,
         azimuthErrorDegrees: finalAzimuthError,
       });
+      if (isTrackCalculation) throw new Error("三脚候補線に必要な精密地形を取得できませんでした");
       return null;
     }
 
@@ -2763,7 +2787,7 @@ async function calculateOneCandidates(
     }
   }
 
-  if (!preparedProfileCandidate) recordDiagnostics(point.label, {
+  if (shouldRecordDiagnostics) recordDiagnostics(point.label, {
     initialSolutionCount: initialSolutions.length,
     convergedCount: unique.length,
     terrainRequestedPoints: terrainRequestedCount,
@@ -2871,6 +2895,44 @@ export async function confirmTripodProfileCandidateBatch(
     if (input.signal?.aborted) throw input.signal.reason ?? error;
   }
   return confirmed;
+}
+
+export type TripodTrackPointInput = {
+  subject: GroundPoint;
+  id: CelestialScreenPoint["id"];
+  label: string;
+  cameraSettings: CameraSettings;
+  date: Date;
+  calculationMode: CalculationMode;
+  previewAspectRatio?: number;
+  distanceRange?: TripodDistanceRange;
+  refractionWeather?: RefractionWeatherContext;
+  refractionWeatherResolver?: RefractionWeatherResolver;
+  initialDirectionObserver?: GroundPoint;
+  viewCorrection?: CameraViewCorrection;
+  signal?: AbortSignal;
+};
+
+/** 時刻を指定して、画面の候補点と同じ全域探索・精密収束を行う。 */
+export async function calculateTripodTrackPoint(
+  input: TripodTrackPointInput,
+  terrainSampler: TerrainSampler = sampleTripodSupportSurface
+): Promise<TripodCandidate | null> {
+  const { subject, id, label, cameraSettings, date, calculationMode, signal } = input;
+  abortIfRequested(signal);
+  const observer = input.initialDirectionObserver ??
+    withLensCenterHeight(subject, cameraSettings.lensCenterHeightMeters);
+  const horizontal = calculateCelestialHorizontalCoordinates(id, date, observer, calculationMode, input.refractionWeather);
+  if (!Number.isFinite(horizontal.altitudeDegrees) || horizontal.altitudeDegrees <= 0.25) return null;
+
+  const [candidate] = await calculateOneCandidates(
+    subject, { id, label, ...horizontal, xPercent: 50, yPercent: 50, inFront: true, visibleInFrame: false },
+    cameraSettings, input.previewAspectRatio ?? 3 / 2, date, calculationMode, terrainSampler,
+    signal, input.distanceRange, undefined, input.refractionWeather, input.refractionWeatherResolver,
+    false, input.initialDirectionObserver, input.viewCorrection, undefined, undefined, true
+  );
+  abortIfRequested(signal);
+  return candidate ?? null;
 }
 
 export async function calculateTripodCandidates(
@@ -3047,7 +3109,6 @@ export async function calculateTripodCandidates(
   // 得られなかった場合は、通信起因の失敗である可能性が高いとみなし、
   // 呼び出し側（App.tsx）が「候補なし」ではなく「通信エラー」として
   // 案内できるよう区別する。
-  const TERRAIN_FAILURE_RATIO_THRESHOLD = 0.5;
   const finalizeDiagnostics = () => {
     if (!lastSearchDiagnostics) return;
     lastSearchDiagnostics.finishedAtMs = Date.now();

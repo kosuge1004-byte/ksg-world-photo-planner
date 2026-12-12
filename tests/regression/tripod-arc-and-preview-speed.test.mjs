@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 
+import { Color, EntityCollection, JulianDate } from "cesium";
 import { buildTripodCandidateRiseSetArc } from "../../src/cesium/tripodCandidateRiseSetArc.ts";
+import { updateTripodCandidateEntities } from "../../src/cesium/tripodCandidateEntities.ts";
 import { buildTripodSearchBaseLines } from "../../src/cesium/tripodSearchLine.ts";
 import { selectFarthestVerifiedCandidate } from "../../src/cache/tripodBearingProfileManager.ts";
 
@@ -91,7 +93,10 @@ test("sun, moon and Milky Way rise-to-set guides stay inside the configured sear
   const app = await readFile(new URL("../../src/App.tsx", import.meta.url), "utf8");
   assert.match(map2d, /map-tripod-rise-set-arc/);
   assert.match(entities, /の出から入までの三脚候補線/);
-  assert.match(app, /buildTripodCandidateRiseSetArc/);
+  const display = await readFile(new URL("../../src/cesium/tripodCandidateArcDisplay.ts", import.meta.url), "utf8");
+  assert.match(app, /buildDisplayedExactTripodTrack\(timeline, arc, resolved, candidate, trackFocusTime\)/);
+  assert.match(display, /buildExactTripodTrackArc\(timeline, points\)/);
+  assert.doesNotMatch(app, /buildTripodCandidateRiseSetArc/);
   assert.match(app, /candidateRiseSetArcs=\{tripodCandidateRiseSetArcs\}/);
 });
 
@@ -114,7 +119,7 @@ test("multiple cached intersections collapse to the same farthest candidate as t
   assert.equal(selected.intersectionCount, 1);
 });
 
-test("rise-set guides use thinner red dashes and 3D adds the white camera sight line", async () => {
+test("the exact rise-set track is solid red and 3D keeps its separate white dashed camera sight line", async () => {
   const css = await readFile(new URL("../../src/App.css", import.meta.url), "utf8");
   const overlay = await readFile(new URL("../../src/components/Map2DOverlay.tsx", import.meta.url), "utf8");
   const candidateEntities = await readFile(
@@ -127,21 +132,44 @@ test("rise-set guides use thinner red dashes and 3D adds the white camera sight 
   );
   const app = await readFile(new URL("../../src/App.tsx", import.meta.url), "utf8");
 
-  assert.match(css, /\.map-tripod-rise-set-arc\s*\{[\s\S]*?stroke:\s*rgba\(255, 105, 105, \.98\);[\s\S]*?stroke-width:\s*\.625;[\s\S]*?stroke-dasharray:\s*6 4;/);
-  assert.match(css, /\.map-tripod-rise-set-arc\.terrain\s*\{\s*stroke:\s*rgba\(255, 42, 42, \.98\);\s*stroke-dasharray:\s*none;/);
-  assert.match(overlay, /\.sort\(\(a, b\) => Number\(b\.kind === "terrain"\) - Number\(a\.kind === "terrain"\)\)/);
-  assert.match(candidateEntities, /PolylineDashMaterialProperty/);
-  // 2026-10-08: 目安の線（破線）の太さは従来どおり。標高を加味した線（実線）だけ少し太い。
-  assert.match(candidateEntities, /width:\s*viewer\.scene\.globe\?\.show === true \? \(arc\.kind === "terrain" \? 1\.25 : 0\.625\) : 2\.5/);
-  assert.match(candidateEntities, /Color\.RED\.withAlpha\(0\.98\)/);
-  assert.match(candidateEntities, /const CALCULATED_ARC_COLOR = Color\.fromCssColorString\("#ff6969"\)/);
-  assert.match(candidateEntities, /zIndex:\s*arc\.kind === "terrain" \? 0 : arc\.kind === "profile" \? 2 : 1/);
+  const exactStyle = css.match(/\.map-tripod-rise-set-arc\s*\{([^}]+)\}/)?.[1];
+  assert.ok(exactStyle);
+  assert.match(exactStyle, /stroke:\s*rgba\(255, 42, 42, \.98\);\s*stroke-width:\s*1;/);
+  assert.doesNotMatch(exactStyle, /stroke-dasharray:/);
+  assert.match(overlay, /const exactArcs = candidateRiseSetArcs\.filter\(\(arc\) => arc\.kind === "terrain"\)/);
+  assert.match(candidateEntities, /width:\s*viewer\.scene\.globe\?\.show === true \? 1\.25 : 2\.5/);
+  assert.doesNotMatch(candidateEntities, /PolylineDashMaterialProperty/);
   assert.match(sightLine, /Color\.WHITE\.withAlpha/);
   assert.match(sightLine, /PolylineDashMaterialProperty/);
   assert.match(sightLine, /ellipsoidalHeightMeters\(tripod\) \+ lensCenterHeightMeters/);
   assert.match(sightLine, /arcType:\s*ArcType\.NONE/);
   assert.match(app, /mapDisplayMode !== "3d"[\s\S]*?clearTripodSubjectSightLineEntity/);
   assert.match(app, /updateTripodSubjectSightLineEntity\([\s\S]*?subjectPoint,[\s\S]*?tripodPoint,[\s\S]*?cameraSettings\.lensCenterHeightMeters/);
+});
+
+test("the 3D candidate renderer ignores both approximate tracks and keeps the exact ground polyline", () => {
+  const time = Date.parse("2027-01-01T01:47:00+09:00");
+  const points = [132.75441, 132.75439].map((longitude, index) => ({
+    id: "moon", label: "月", latitude: 33.85, longitude, height: 52, distanceMeters: 980,
+    solutionType: "aligned", timestampMilliseconds: time + index * 60_000,
+  }));
+  const common = { id: "moon", riseAt: new Date(time), setAt: new Date(time + 10 * 60_000) };
+  const exact = { ...common, kind: "terrain", points, segments: [points] };
+  const calculated = points.map((point) => ({ ...point, solutionType: "preliminary" }));
+  const profile = { ...common, kind: "profile", points: calculated, segments: [calculated] };
+  const flat = { ...profile, kind: "flat" };
+  const entities = new EntityCollection();
+  const viewer = { entities, isDestroyed: () => false, scene: { globe: { show: true }, requestRender() {} } };
+
+  updateTripodCandidateEntities(viewer, [], [flat, profile]);
+  assert.equal(entities.values.length, 0);
+  updateTripodCandidateEntities(viewer, [], [flat, profile, exact]);
+  assert.equal(entities.values.length, 1);
+  const polyline = entities.values[0].polyline;
+  const sampledAt = JulianDate.fromDate(new Date(time));
+  assert.equal(polyline.clampToGround.getValue(sampledAt), true);
+  assert.equal(polyline.positions.getValue(sampledAt).length, points.length);
+  assert.ok(polyline.material.getValue(sampledAt).color.equals(Color.fromCssColorString("#ff2a2a").withAlpha(0.98)));
 });
 
 test("downloaded bearing profiles are read in one transaction before exact refinement", async () => {

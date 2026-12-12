@@ -10,7 +10,6 @@ const {
   deleteProjectTerrainArcSnapshot,
   loadProjectTerrainArcSnapshot,
   projectTerrainArcContextKey,
-  restoreProjectTerrainArcProfiles,
   restoreProjectTerrainArcs,
   saveProjectTerrainArcSnapshot,
 } = await import("../../src/cache/projectTerrainArcCache.ts");
@@ -25,6 +24,16 @@ const subject = {
   subjectSurfaceTarget: "structure-roof",
   structureHeightMeters: 20,
   label: "テスト建物",
+};
+
+const initialDirectionObserver = {
+  latitude: 35.680001,
+  longitude: 139.760002,
+  height: 51.25,
+  ellipsoidalHeightMeters: 51.25,
+  orthometricHeightMeters: 11.85,
+  geoidHeightMeters: 39.4,
+  label: "初期探索方向の観測点",
 };
 
 function context(overrides = {}) {
@@ -73,6 +82,9 @@ test("プリセットの確定線は日時と計算条件が同じ場合だけ�
   const key = projectTerrainArcContextKey(context());
   const snapshot = createProjectTerrainArcSnapshot(key, [exactArc()]);
   assert.ok(snapshot);
+  assert.equal(snapshot.version, 4);
+  assert.equal(snapshot.arcs[0].kind, "terrain");
+  assert.equal("profiles" in snapshot, false);
   assert.equal(JSON.stringify(snapshot).includes("shouldNotPersist"), false);
 
   const restored = restoreProjectTerrainArcs(snapshot, key);
@@ -87,9 +99,42 @@ test("プリセットの確定線は日時と計算条件が同じ場合だけ�
   assert.deepEqual(restoreProjectTerrainArcs(snapshot, differentLensKey), []);
 });
 
-test("平坦地形の目安線は確定線として保存しない", () => {
+test("共有結果のキーは初期方向の観測点と両方の高さ基準まで完全一致させる", () => {
+  const key = projectTerrainArcContextKey(context({ initialDirectionObserver }));
+  assert.notEqual(key, projectTerrainArcContextKey(context()));
+  for (const [property, value] of [
+    ["latitude", initialDirectionObserver.latitude + 1e-10],
+    ["longitude", initialDirectionObserver.longitude + 1e-10],
+    ["height", initialDirectionObserver.height + 1e-10],
+    ["ellipsoidalHeightMeters", initialDirectionObserver.ellipsoidalHeightMeters + 1e-10],
+    ["orthometricHeightMeters", initialDirectionObserver.orthometricHeightMeters + 1e-10],
+    ["geoidHeightMeters", initialDirectionObserver.geoidHeightMeters + 1e-10],
+  ]) {
+    assert.notEqual(key, projectTerrainArcContextKey(context({
+      initialDirectionObserver: { ...initialDirectionObserver, [property]: value },
+    })), property);
+  }
+});
+
+test("terrainかつalignedの完成済みアーク以外は保存しない", () => {
+  const key = projectTerrainArcContextKey(context());
   const flat = { ...exactArc(), kind: "flat" };
-  assert.equal(createProjectTerrainArcSnapshot(projectTerrainArcContextKey(context()), [flat]), null);
+  const profile = { ...exactArc(), kind: "profile" };
+  const preliminaryPoints = exactArc().points.map((item) => ({ ...item, solutionType: "preliminary" }));
+  const preliminaryTerrain = {
+    ...exactArc(),
+    points: preliminaryPoints,
+    segments: [preliminaryPoints],
+  };
+  const unknownBody = { ...exactArc(), id: "venus" };
+  assert.equal(createProjectTerrainArcSnapshot(key, [flat]), null);
+  assert.equal(createProjectTerrainArcSnapshot(key, [profile]), null);
+  assert.equal(createProjectTerrainArcSnapshot(key, [preliminaryTerrain]), null);
+  assert.equal(createProjectTerrainArcSnapshot(key, [unknownBody]), null);
+
+  const mixed = createProjectTerrainArcSnapshot(key, [flat, preliminaryTerrain, exactArc()]);
+  assert.ok(mixed);
+  assert.deepEqual(mixed.arcs.map(({ id }) => id), ["moon"]);
 });
 
 test("単独の地形交点をプリセットに保存しても線は作らない", () => {
@@ -101,12 +146,18 @@ test("単独の地形交点をプリセットに保存しても線は作らな�
   assert.deepEqual(restoreProjectTerrainArcs(snapshot, key)[0].segments, [points]);
 });
 
-test("旧版の断面近似線を精密候補線として復元しない", () => {
+test("v1/v2/v3と断面近似プロファイル入りスキーマを復元しない", () => {
   const key = projectTerrainArcContextKey(context());
   const snapshot = createProjectTerrainArcSnapshot(key, [exactArc()]);
   assert.ok(snapshot);
   assert.deepEqual(restoreProjectTerrainArcs({ ...snapshot, version: 1 }, key), []);
   assert.deepEqual(restoreProjectTerrainArcs({ ...snapshot, version: 2 }, key), []);
+  assert.deepEqual(restoreProjectTerrainArcs({ ...snapshot, version: 3 }, key), []);
+  assert.deepEqual(restoreProjectTerrainArcs({ ...snapshot, profiles: [] }, key), []);
+
+  const mislabeledSolid = structuredClone(snapshot);
+  mislabeledSolid.arcs[0].segments[0][0].solutionType = "preliminary";
+  assert.deepEqual(restoreProjectTerrainArcs(mislabeledSolid, key), []);
 });
 
 test("確定線はIndexedDBでプリセットIDごとに永続化・削除できる", async () => {
@@ -119,39 +170,33 @@ test("確定線はIndexedDBでプリセットIDごとに永続化・削除でき
   assert.ok(loaded);
   assert.equal(restoreProjectTerrainArcs(loaded, key).length, 1);
 
+  // 旧形式を保存しようとしても、既存のv4端末キャッシュを壊さない。
+  await saveProjectTerrainArcSnapshot(projectId, { ...snapshot, version: 3, profiles: [] });
+  const stillLoaded = await loadProjectTerrainArcSnapshot(projectId);
+  assert.equal(stillLoaded?.version, 4);
+  assert.equal(restoreProjectTerrainArcs(stillLoaded, key).length, 1);
+
   await deleteProjectTerrainArcSnapshot(projectId);
   assert.equal(await loadProjectTerrainArcSnapshot(projectId), null);
 });
 
-test("プリセットを開き直しても断面の破線と精密確認の実線をそれぞれ復元できる", async () => {
-  const projectId = "preset-two-candidate-line-types";
+test("複数天体の完成済みアークだけを保存し、同じ天体の重複は拒否する", () => {
   const key = projectTerrainArcContextKey(context());
-  const exact = exactArc();
-  const points = exact.points.map((item) => ({ ...item, solutionType: "preliminary", longitude: item.longitude + 0.00002 }));
-  const { model, ...geometry } = exact;
-  const profile = { ...geometry, kind: "profile", points, segments: [points] };
-  const coveredTimes = new Set(points.map((item) => item.timestampMilliseconds));
-  coveredTimes.add(points[1].timestampMilliseconds + 120_000);
-  const snapshot = createProjectTerrainArcSnapshot(key, [exact], { moon: { arc: profile, coveredTimes } });
+  const moon = exactArc();
+  const sunPoints = moon.points.map((item) => ({ ...item, id: "sun", label: "太陽" }));
+  const sun = { ...moon, id: "sun", points: sunPoints, segments: [sunPoints] };
+  const snapshot = createProjectTerrainArcSnapshot(key, [moon, sun]);
   assert.ok(snapshot);
-  await saveProjectTerrainArcSnapshot(projectId, snapshot);
-  const loaded = await loadProjectTerrainArcSnapshot(projectId);
-  assert.deepEqual(restoreProjectTerrainArcs(loaded, key)[0].points, exact.points);
-  assert.deepEqual(restoreProjectTerrainArcProfiles(loaded, key), {
-    moon: { arc: profile, coveredTimes },
-  });
-  assert.deepEqual(restoreProjectTerrainArcProfiles(loaded, projectTerrainArcContextKey(context({ refractionMode: "auto" }))), {});
-  const mislabeledSolid = structuredClone(loaded);
-  mislabeledSolid.arcs[0].segments[0][0].solutionType = "preliminary";
-  assert.deepEqual(restoreProjectTerrainArcs(mislabeledSolid, key), []);
-  await deleteProjectTerrainArcSnapshot(projectId);
+  assert.deepEqual(restoreProjectTerrainArcs(snapshot, key).map(({ id }) => id), ["moon", "sun"]);
+  assert.equal(createProjectTerrainArcSnapshot(key, [moon, exactArc()]), null);
 });
 
 test("プリセットの保存・読込・削除と候補線キャッシュが接続されている", () => {
   const app = readFileSync(new URL("../../src/App.tsx", import.meta.url), "utf8");
-  assert.match(app, /const terrainArcSnapshot = useMemo[\s\S]*createProjectTerrainArcSnapshot\(terrainArcProjectContextKey, exactArcs, profiles\)/);
+  assert.match(app, /const terrainArcSnapshot = useMemo[\s\S]*createProjectTerrainArcSnapshot\(\s*terrainArcProjectContextKey,\s*(?:exactArcs|Object\.values\([\s\S]*?\.filter\()/);
   assert.match(app, /function commitProjectSave[\s\S]*const snapshot = terrainArcSnapshot;[\s\S]*saveProjectTerrainArcSnapshot/);
   assert.match(app, /loadPlannerProject[\s\S]*loadProjectTerrainArcSnapshot[\s\S]*setSubjectPoint/);
-  assert.match(app, /const restoredArcs = restoreProjectTerrainArcs[\s\S]*const storedProfiles = restoreProjectTerrainArcProfiles[\s\S]*terrainArcResultRef\.current = restored/);
+  assert.match(app, /const restoredArcs = restoreProjectTerrainArcs[\s\S]*terrainArcResultRef\.current = restored/);
+  assert.doesNotMatch(app, /restoreProjectTerrainArcProfiles|ProjectTerrainArcProfiles/);
   assert.match(app, /removePlannerProject[\s\S]*deleteProjectTerrainArcSnapshot/);
 });

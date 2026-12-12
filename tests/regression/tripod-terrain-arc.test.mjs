@@ -124,7 +124,9 @@ test("guide-line ground references never confuse geoid separation with ellipsoid
 
 test("the selected exact candidate is the single displayed point and lies on the terrain line", async () => {
   const app = await readFile(new URL("../../src/App.tsx", import.meta.url), "utf8");
-  assert.match(app, /const candidate = exactCandidates\.get\(id\);[\s\S]*?buildDisplayedTripodCandidateArcs\(\{[\s\S]*?candidate,[\s\S]*?timestampMilliseconds: selectedDate\.getTime\(\)/);
+  const display = await readFile(new URL("../../src/cesium/tripodCandidateArcDisplay.ts", import.meta.url), "utf8");
+  assert.match(app, /const candidate = displayedTripodCandidates\.find\(\(item\) => item\.id === id && item\.solutionType === "aligned"\);[\s\S]*?buildDisplayedExactTripodTrack\(timeline, arc, resolved, candidate, trackFocusTime\)/);
+  assert.match(display, /points\.set\(timestamp, candidate\);\s*const exactArc = timeline && buildExactTripodTrackArc\(timeline, points\)/);
   assert.match(app, /farthestTripodCandidatesByBody\(tripodCandidates\.filter/);
   const candidates = farthestTripodCandidatesByBody([
     { id: "moon", label: "月", latitude: 35, longitude: 136, height: 10, distanceMeters: 100 },
@@ -145,8 +147,6 @@ test("the selected exact candidate is the single displayed point and lies on the
   const replaced = aligned.points.find((point) => point.timestampMilliseconds === target.timestampMilliseconds);
   assert.equal(replaced.latitude, exact.latitude);
   assert.equal(replaced.longitude, exact.longitude);
-  // 目安の線の高さ基準は被写体ごとに固定し、三脚ピンの移動では決め直さない。
-  assert.match(app, /frozenArcReferenceRef\.current\?\.key === subjectGroundKey/);
   const flat = buildTripodCandidateRiseSetArc({ ...day, referenceGroundEllipsoidalHeightMeters: [GROUND] });
   assert.equal(flat.kind, "flat");
   assert.equal(riseSetArcSegments(flat).length, 1);
@@ -210,11 +210,12 @@ test("1851m moon candidate stays a red dot and cannot make the Matsuyama guide t
 
   const entities = new EntityCollection();
   const viewer = { entities, isDestroyed: () => false, scene: { requestRender() {} } };
-  updateTripodCandidateEntities(viewer, [], [pointOnly]);
+  const exactPointOnly = { ...pointOnly, kind: "terrain" };
+  updateTripodCandidateEntities(viewer, [], [exactPointOnly]);
   assert.equal(entities.values.length, 1);
   assert.ok(entities.values[0].point.color.getValue().equals(Color.fromCssColorString("#ff2a2a")));
   assert.equal(entities.values[0].polyline, undefined);
-  updateTripodCandidateEntities(viewer, [candidate], [pointOnly]);
+  updateTripodCandidateEntities(viewer, [candidate], [exactPointOnly]);
   assert.equal(entities.values.length, 1, "選択マーカーと同位置の赤点を重ねて追加しない");
   assert.ok(entities.values[0].point.color.getValue().equals(Color.fromCssColorString("#ff2a2a")));
 });
@@ -707,16 +708,23 @@ test("a published file for another place, range or with broken heights is reject
   ), null);
 });
 
-test("app wiring: exact terrain line, exact candidate anchor, and no rounded fallback", async () => {
+test("app wiring: foreground first, priority exact times, and only verified tracks reach the maps", async () => {
   const app = await readFile(new URL("../../src/App.tsx", import.meta.url), "utf8");
   const map2d = await readFile(new URL("../../src/components/Map2DOverlay.tsx", import.meta.url), "utf8");
   const entities = await readFile(new URL("../../src/cesium/tripodCandidateEntities.ts", import.meta.url), "utf8");
   const css = await readFile(new URL("../../src/App.css", import.meta.url), "utf8");
-  // 地形断面の到着ごとに計算値を公開し、未取得の区間は線を消さずに自動再試行する。
-  assert.match(app, /onProgress: \(progress\) => \{[\s\S]*?exactLookup = progress\.lookup;[\s\S]*?updateProfile\(\)/);
-  assert.match(app, /profileArc: profile\?\.arc \?\? undefined,\s*profileCoveredTimes: profile\?\.coveredTimes,\s*guideArc,/);
-  assert.match(app, /setTerrainArcRetrySequence/);
-  assert.match(app, /retryDelaysMs = \[5_000, 15_000, 60_000, 300_000\]/);
+  assert.match(app, /const ids = prioritizedRiseSetCandidateBodyIds\(priorityId\)\.filter\(\(id\) => celestialVisibility\[id\]\);/);
+  assert.match(app, /buildRiseSetArcTimeline\(\{[\s\S]*?passes\[id\].*sampleMinutes: 2,/);
+  assert.match(app, /const foregroundTrackBusy = timelineInteracting \|\| isBearingProfileDownloadActive \|\|[\s\S]*?tripodCandidateCalculationStatus === "calculating"/);
+  assert.match(app, /activeTrackPointRef\.current\?\.abort\(\);\s*\}, \[trackFocusTime, foregroundTrackBusy\]\)/);
+  assert.match(app, /if \(foreground\.busy\) continue;\s*const ordered = prioritizedExactTripodTrackTimes\(timeline, foreground\.timestamp\)/);
+  assert.match(app, /resolved\.set\(foreground\.timestamp, selected\);[\s\S]*?const timestamp = ordered\.find\(\(time\) => !resolved\.has\(time\) && !failed\.has\(time\)\);[\s\S]*?calculateTripodTrackPoint\(\{[\s\S]*?date: new Date\(timestamp\)/);
+  assert.match(app, /12_000, "隣接時刻の候補点が応答しませんでした", pointController\.signal\);[\s\S]*?if \(pointController\.signal\.aborted \|\| controller\.signal\.aborted\) continue;\s*resolved\.set\(timestamp, candidate\)/);
+  assert.match(app, /Math\.abs\(timestamp - foreground\.timestamp\) <= 2 \* 60_000[\s\S]*?update\(\)/);
+  assert.match(app, /if \(remaining\) retry = true;\s*else completed\[id\] = true;/);
+  assert.match(app, /\[5_000, 15_000, 60_000, 300_000\][\s\S]*?setTerrainArcRetrySequence/);
+  assert.match(app, /createProjectTerrainArcSnapshot\(terrainArcProjectContextKey,[\s\S]*?terrainArcResult\.completed\[arc\.id\]/);
+  assert.doesNotMatch(app, /buildTripodCandidateRiseSetArc|buildDisplayedTripodCandidateArcs|loadInteractiveTerrainWindow|confirmTerrainRiseSetArc/);
   // ダウンロードの完了・更新・削除で読み直す（＝自動で切り替わる）。
   assert.match(app, /terrainSectionRevision = useMemo\(\(\) => \{[\s\S]*?downloadedSpotData\.find/);
   assert.match(app, /revision: terrainSectionRevision,/);
@@ -724,28 +732,24 @@ test("app wiring: exact terrain line, exact candidate anchor, and no rounded fal
   const sections = await readFile(new URL("../../src/cache/tripodTerrainSections.ts", import.meta.url), "utf8");
   assert.match(sections, /fetchBearingProfileBatch\(/);
   assert.match(sections, /const sources = exactRequired[\s\S]*?\["exact"\]/);
-  assert.match(app, /new Set\(\[\.\.\.windowBearings, \.\.\.requiredTerrainBearings\(timeline\)\]\)/);
-  assert.match(app, /const ids = prioritizedRiseSetCandidateBodyIds\(priorityId\);/);
-  assert.match(app, /if \(arc\) \{\s*arcs\[id\] = arc;[\s\S]*?completed\[id\] = true;[\s\S]*?publish\(\);/);
-  assert.match(app, /id !== request\.priorityId && foregroundTripodStatusRef\.current === "calculating"/);
-  assert.match(app, /terrainArcWindow\(timeline,[\s\S]*?loadInteractiveTerrainWindow\([\s\S]*?await updateProfile\(\)/);
-  assert.match(app, /terrainArc: progress\?\.arcs\[id\] \?\? progress\?\.previews\[id\]/);
-  assert.doesNotMatch(app, /createProjectTerrainArcSnapshot\([^;]*terrainArcResult\.previews/);
-  assert.match(app, /terrainArcRequest\.ids\.flatMap\(\(id\) => \{\s*if \(!celestialVisibility\[id\]\) return \[\];/);
   assert.match(app, /function commitManuallyPlacedSubject[\s\S]*?lastConfirmedTripodCandidatesRef\.current = \[\];[\s\S]*?setTripodCandidates\(\[\]\);/);
   assert.equal((app.match(/commitManuallyPlacedSubject\(point\);/g) ?? []).length, 3);
   // ドラッグ中も古い候補を新しい方位へ再投影せず、現在時刻の解だけを表示する。
   assert.doesNotMatch(app, /calculateKarneyDestinationPoint/);
   assert.match(app, /const displayedTripodCandidates = useMemo\(\(\) =>[\s\S]*?tripodCandidateContexts\.current\.get\(candidate\)[\s\S]*?context\.timestampMilliseconds === selectedDate\.getTime\(\)[\s\S]*?context\.maxDistanceMeters === precisionSettings\.tripodSearchMaxDistanceMeters/);
-  // 区間ごとに描き、標高を加味した線は実線・目安の線は破線。
-  assert.match(map2d, /riseSetArcSegments\(arc\)/);
+  // 両マップは同じ精密区間だけを受け取り、地形で孤立した候補は点を残す。
+  for (const renderSource of [map2d, entities]) {
+    assert.match(renderSource, /candidateRiseSetArcs\.filter\(\(arc\) => arc\.kind === "terrain"\)/);
+    assert.match(renderSource, /riseSetArcSegments\(arc\)/);
+    assert.match(renderSource, /exactArcs\.flatMap\(riseSetArcIsolatedPoints\)/);
+  }
   assert.match(map2d, /<circle[\s\S]*className="map-tripod-isolated-point"/);
   assert.match(app, /alignTripodSearchBaseLines\(tripodSearchBaseLines, displayedTripodCandidates\)/);
-  assert.match(app, /profiles\[id\] = \{ arc: arc \? \{ \.\.\.arc, kind: "profile" \} : null, coveredTimes \};\s*publish\(\)/);
-  assert.match(app, /const verified = seedArc \? await confirmTerrainRiseSetArc/);
   assert.match(map2d, /line\.confirmedAnchor \?\? localDirectionCoordinate/);
   assert.match(map2d, /"map-tripod-rise-set-arc terrain"/);
-  assert.match(css, /\.map-tripod-rise-set-arc\.terrain\s*\{[\s\S]*?stroke-dasharray:\s*none;/);
-  assert.match(entities, /riseSetArcSegments\(arc\)/);
-  assert.match(entities, /arc\.kind === "terrain"\s*\?\s*new ColorMaterialProperty/);
+  const exactStyle = css.match(/\.map-tripod-rise-set-arc\s*\{([^}]+)\}/)?.[1];
+  assert.ok(exactStyle);
+  assert.match(exactStyle, /stroke:\s*rgba\(255, 42, 42, \.98\)/);
+  assert.doesNotMatch(exactStyle, /stroke-dasharray:/);
+  assert.match(entities, /material:\s*new ColorMaterialProperty\(ISOLATED_POINT_COLOR\.withAlpha\(0\.98\)\)/);
 });

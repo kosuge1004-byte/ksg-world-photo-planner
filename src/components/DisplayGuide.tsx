@@ -8,7 +8,6 @@ type GuideSample =
   | "line-milky-way"
   | "line-polaris"
   | "line-candidate-exact"
-  | "line-candidate-estimate"
   | "line-sight"
   | "line-preview-track"
   | "line-measure"
@@ -78,10 +77,7 @@ export function DisplayGuide({ onClose }: Props) {
           被写体から北極星方向へ伸びる探索基礎ラインです。
         </GuideRow>
         <GuideRow sample="line-candidate-exact" title="赤の細い実線（三脚候補線・確定）">
-          天体の出から入までの各時刻について、標高を含めて計算できた三脚候補点を結んだ線です。尾根などで解が途切れる区間は線も分かれます。
-        </GuideRow>
-        <GuideRow sample="line-candidate-estimate" title="赤の細い破線（三脚候補線・目安）">
-          地形断面の計算値、または地形の読み込み前に使う地表高の目安から描いた候補線です。実線と重なる場所では明るい赤の破線が上に見えます。
+          各時刻で精密計算した三脚候補点を結ぶ線です。選択時刻の周辺から、確定した区間が順に表示されます。
         </GuideRow>
         <GuideRow sample="line-sight" title="白の破線（3D地図のみ）">
           被写体の正式位置と、三脚のカメラレンズ中心を空間上で結ぶ視線です。
