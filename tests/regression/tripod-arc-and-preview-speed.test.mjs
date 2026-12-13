@@ -137,7 +137,7 @@ test("the exact rise-set track is solid red and 3D keeps its separate white dash
   assert.match(exactStyle, /stroke:\s*rgba\(255, 42, 42, \.98\);\s*stroke-width:\s*1;/);
   assert.doesNotMatch(exactStyle, /stroke-dasharray:/);
   assert.match(overlay, /const exactArcs = candidateRiseSetArcs\.filter\(\(arc\) => arc\.kind === "terrain"\)/);
-  assert.match(candidateEntities, /width:\s*viewer\.scene\.globe\?\.show === true \? 1\.25 : 2\.5/);
+  assert.match(candidateEntities, /const width = viewer\.scene\.globe\?\.show === true \? 1\.25 : 2\.5;[\s\S]*?polyline: \{[\s\S]*?\bwidth,/);
   assert.doesNotMatch(candidateEntities, /PolylineDashMaterialProperty/);
   assert.match(sightLine, /Color\.WHITE\.withAlpha/);
   assert.match(sightLine, /PolylineDashMaterialProperty/);

@@ -2071,7 +2071,7 @@ function App() {
       return () => controller.abort();
     }
 
-    // Phase4-4: プレビュー、軌跡、遮蔽計算は同じ気象コンテキストを共有する。
+    // プレビューは現在の観測位置の気象で補正する。
     // 三脚ピン未設置時は被写体地点を初期気象地点として使い、三脚候補確定後は
     // calculateTripodCandidates() 内で候補地点の気象へ再解決して再収束する。
     // 選択日時そのものを「現在時刻」と誤認せず、実時刻を基準に予報/平年値を選ぶ。
@@ -2118,11 +2118,7 @@ function App() {
 
   const resolveTripodCandidateRefractionWeather = useCallback(
     async (point: GroundPoint, signal?: AbortSignal): Promise<RefractionWeatherContext | undefined> => {
-      if (precisionSettings.refractionCorrectionMode !== "auto") {
-        return previewRefractionWeather;
-      }
-      const localController = signal ? undefined : new AbortController();
-      const resolvedSignal = signal ?? localController!.signal;
+      if (precisionSettings.refractionCorrectionMode !== "auto") return undefined;
       const context = await prepareRefractionWeatherContext({
         accuracyMode: precisionSettings.accuracyMode,
         mode: precisionSettings.refractionCorrectionMode,
@@ -2130,18 +2126,47 @@ function App() {
         searchStart: selectedDayStart,
         searchEnd: selectedDayEnd,
         now: new Date(),
-        signal: resolvedSignal,
+        signal: signal ?? new AbortController().signal,
       });
       return context;
     },
     [
       precisionSettings.accuracyMode,
       precisionSettings.refractionCorrectionMode,
-      previewRefractionWeather,
       selectedDayStart,
       selectedDayEnd,
     ]
   );
+
+  const [terrainArcWeather, setTerrainArcWeather] = useState<{
+    subject: GroundPoint;
+    resolve: typeof resolveTripodCandidateRefractionWeather;
+    context: RefractionWeatherContext;
+  }>();
+  useEffect(() => {
+    if (!subjectPoint || precisionSettings.refractionCorrectionMode !== "auto") return;
+    const controller = new AbortController();
+    const resolve = resolveTripodCandidateRefractionWeather;
+    void (async () => {
+      let context: RefractionWeatherContext | undefined;
+      try {
+        context = await resolve(subjectPoint, controller.signal);
+      } catch (error) {
+        if (controller.signal.aborted || !isAbortError(error)) throw error;
+        // 同じ気象リクエストを共有していたプレビュー側がピン移動で中断した場合。
+        context = await resolve(subjectPoint, controller.signal);
+      }
+      if (!controller.signal.aborted && context?.effectiveMode === "weather") {
+        setTerrainArcWeather({ subject: subjectPoint, resolve, context });
+      }
+    })().catch((error: unknown) => {
+      if (!controller.signal.aborted) console.warn("三脚候補線の初期気象を取得できませんでした", error);
+    });
+    return () => controller.abort();
+  }, [subjectPoint, precisionSettings.refractionCorrectionMode, resolveTripodCandidateRefractionWeather]);
+  const terrainArcRefractionWeather = terrainArcWeather?.subject === subjectPoint &&
+    terrainArcWeather?.resolve === resolveTripodCandidateRefractionWeather
+    ? terrainArcWeather.context : undefined;
 
   const tripodSearchBaseLines = useMemo(
     () => buildTripodSearchBaseLines(
@@ -2166,7 +2191,7 @@ function App() {
         dayStart: selectedDayStart,
         lensCenterHeightMeters: cameraSettings.lensCenterHeightMeters,
         calculationMode,
-        refractionWeather: previewRefractionWeather,
+        refractionWeather: terrainArcRefractionWeather,
       });
       if (carryOver) ends[id] = carryOver.setAt.getTime();
     }
@@ -2176,7 +2201,7 @@ function App() {
     selectedDayStart,
     cameraSettings.lensCenterHeightMeters,
     calculationMode,
-    previewRefractionWeather,
+    terrainArcRefractionWeather,
   ]);
   const selectedTimeForArcPass = selectedDate.getTime();
   const arcPassKey = (["sun", "moon", "milkyWay"] as RiseSetCandidateBodyId[])
@@ -2216,7 +2241,7 @@ function App() {
       lensCenterHeightMeters: cameraSettings.lensCenterHeightMeters,
       calculationMode,
       maxDistanceMeters,
-      refractionWeather: previewRefractionWeather,
+      refractionWeather: terrainArcRefractionWeather,
       accuracyMode: precisionSettings.accuracyMode,
       refractionMode: precisionSettings.refractionCorrectionMode,
       revision: terrainSectionRevision,
@@ -2224,8 +2249,6 @@ function App() {
         .map((id) => `${id}:${arcPassFor(id)}`)
         .join(","),
       passes: Object.fromEntries(ids.map((id) => [id, arcPassFor(id)])) as Partial<Record<RiseSetCandidateBodyId, RiseSetArcPass>>,
-      initialDirectionObserver: tripodPoint
-        ? withLensCenterHeight(tripodPoint, cameraSettings.lensCenterHeightMeters) : undefined,
     };
   }, [
     subjectPoint,
@@ -2237,10 +2260,9 @@ function App() {
     precisionSettings.tripodSearchMaxDistanceMeters,
     precisionSettings.accuracyMode,
     precisionSettings.refractionCorrectionMode,
-    previewRefractionWeather,
+    terrainArcRefractionWeather,
     terrainSectionRevision,
     arcPassFor,
-    tripodPoint,
   ]);
   const terrainArcProjectContextKey = useMemo(() => terrainArcRequest
     ? projectTerrainArcContextKey(terrainArcRequest)
@@ -2271,6 +2293,20 @@ function App() {
     });
   }, [terrainArcRequest]);
   const trackFocusTime = selectedDate.getTime();
+  const displayedTrackAnchors = useRef<{
+    contextKey: string;
+    timestamp: number;
+    candidates: TripodCandidate[];
+  } | null>(null);
+  useEffect(() => {
+    if (!terrainArcProjectContextKey) return;
+    const candidates = displayedTripodCandidates.filter((candidate) => candidate.solutionType === "aligned");
+    if (candidates.length > 0) {
+      displayedTrackAnchors.current = {
+        contextKey: terrainArcProjectContextKey, timestamp: trackFocusTime, candidates,
+      };
+    }
+  }, [terrainArcProjectContextKey, trackFocusTime, displayedTripodCandidates]);
   const foregroundTrackBusy = timelineInteracting || isBearingProfileDownloadActive ||
     tripodCandidateCalculationStatus === "idle" || tripodCandidateCalculationStatus === "calculating" ||
     tripodCandidateCalculationStatus === "paused";
@@ -2363,13 +2399,13 @@ function App() {
           const foreground = foregroundTrackRef.current;
           if (foreground.busy) continue;
           const ordered = prioritizedExactTripodTrackTimes(timeline, foreground.timestamp);
-          const selected = foreground.candidates.find((candidate) => candidate.id === id && candidate.solutionType === "aligned");
-          if (selected && ordered.includes(foreground.timestamp) && resolved.get(foreground.timestamp) !== selected) {
-            resolved.set(foreground.timestamp, selected);
-            failed.delete(foreground.timestamp);
-            update();
-          }
-          const timestamp = ordered.find((time) => !resolved.has(time) && !failed.has(time));
+          const hasForegroundAnchor = foreground.candidates.some((candidate) =>
+            candidate.id === id && candidate.solutionType === "aligned");
+          // 前景で表示できる時刻は隣接時刻を先に進め、線の保存には被写体基準の精密解だけを使う。
+          const isMissing = (time: number) => !resolved.has(time) && !failed.has(time);
+          const timestamp = ordered.find((time) =>
+            (!hasForegroundAnchor || time !== foreground.timestamp) && isMissing(time))
+            ?? ordered.find(isMissing);
           if (timestamp === undefined) break;
 
           const pointController = new AbortController();
@@ -2387,7 +2423,6 @@ function App() {
               distanceRange: { minMeters: ABSOLUTE_MIN_DISTANCE_METERS, maxMeters: request.maxDistanceMeters },
               refractionWeather: request.refractionWeather,
               refractionWeatherResolver: resolveTripodCandidateRefractionWeather,
-              initialDirectionObserver: request.initialDirectionObserver,
               signal,
             }), 12_000, "隣接時刻の候補点が応答しませんでした", pointController.signal);
             if (pointController.signal.aborted || controller.signal.aborted) continue;
@@ -2482,10 +2517,14 @@ function App() {
   const tripodCandidateRiseSetArcs = useMemo(() => {
     if (!terrainArcRequest || !terrainArcProjectContextKey) return [];
     const result = terrainArcResult?.contextKey === terrainArcProjectContextKey ? terrainArcResult : null;
+    const anchors = displayedTrackAnchors.current;
+    const retained = anchors?.contextKey === terrainArcProjectContextKey && anchors.timestamp === trackFocusTime
+      ? anchors.candidates : [];
     return terrainArcRequest.ids.flatMap((id) => {
       const timeline = terrainArcTimelines.find((item) => item.id === id);
       const arc = result?.arcs[id];
-      const candidate = displayedTripodCandidates.find((item) => item.id === id && item.solutionType === "aligned");
+      const candidate = displayedTripodCandidates.find((item) => item.id === id && item.solutionType === "aligned")
+        ?? retained.find((item) => item.id === id);
       const track = trackPointsRef.current;
       const resolved = track?.contextKey === terrainArcProjectContextKey ? track.byBody.get(id) : undefined;
       const rendered = buildDisplayedExactTripodTrack(timeline, arc, resolved, candidate, trackFocusTime);
@@ -2512,9 +2551,6 @@ function App() {
       visibleCandidates,
       tripodCandidateRiseSetArcs
     );
-    return () => {
-      if (!viewer.isDestroyed()) clearTripodCandidateEntities(viewer);
-    };
   }, [displayedTripodCandidates, celestialVisibility, mapDisplayMode, mapReady, subjectPoint, tripodCandidateRiseSetArcs]);
 
   useEffect(() => {

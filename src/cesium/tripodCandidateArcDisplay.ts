@@ -20,7 +20,10 @@ export function buildDisplayedExactTripodTrack(
 ): TripodCandidateRiseSetArc | null {
   const terrainArc = storedArc?.kind === "terrain" ? storedArc : undefined;
   if (candidate?.solutionType !== "aligned") return terrainArc ?? null;
-  if (terrainArc && (!resolved || !timeline)) {
+  if (terrainArc && (!resolved?.size || !timeline || riseSetArcSegments(terrainArc).some((segment) =>
+    segment[0].timestampMilliseconds <= timestamp && timestamp <= segment[segment.length - 1].timestampMilliseconds
+  ))) {
+    // 現在の候補が別の地形交点に変わっても、既に確定した区間は切らない。
     return alignTerrainArcToExactCandidate(terrainArc, candidate, timestamp);
   }
   const points = new Map(resolved);

@@ -125,7 +125,7 @@ test("guide-line ground references never confuse geoid separation with ellipsoid
 test("the selected exact candidate is the single displayed point and lies on the terrain line", async () => {
   const app = await readFile(new URL("../../src/App.tsx", import.meta.url), "utf8");
   const display = await readFile(new URL("../../src/cesium/tripodCandidateArcDisplay.ts", import.meta.url), "utf8");
-  assert.match(app, /const candidate = displayedTripodCandidates\.find\(\(item\) => item\.id === id && item\.solutionType === "aligned"\);[\s\S]*?buildDisplayedExactTripodTrack\(timeline, arc, resolved, candidate, trackFocusTime\)/);
+  assert.match(app, /const candidate = displayedTripodCandidates\.find\(\(item\) => item\.id === id && item\.solutionType === "aligned"\)\s*\?\? retained\.find\(\(item\) => item\.id === id\);[\s\S]*?buildDisplayedExactTripodTrack\(timeline, arc, resolved, candidate, trackFocusTime\)/);
   assert.match(display, /points\.set\(timestamp, candidate\);\s*const exactArc = timeline && buildExactTripodTrackArc\(timeline, points\)/);
   assert.match(app, /farthestTripodCandidatesByBody\(tripodCandidates\.filter/);
   const candidates = farthestTripodCandidatesByBody([
@@ -718,7 +718,8 @@ test("app wiring: foreground first, priority exact times, and only verified trac
   assert.match(app, /const foregroundTrackBusy = timelineInteracting \|\| isBearingProfileDownloadActive \|\|[\s\S]*?tripodCandidateCalculationStatus === "calculating"/);
   assert.match(app, /activeTrackPointRef\.current\?\.abort\(\);\s*\}, \[trackFocusTime, foregroundTrackBusy\]\)/);
   assert.match(app, /if \(foreground\.busy\) continue;\s*const ordered = prioritizedExactTripodTrackTimes\(timeline, foreground\.timestamp\)/);
-  assert.match(app, /resolved\.set\(foreground\.timestamp, selected\);[\s\S]*?const timestamp = ordered\.find\(\(time\) => !resolved\.has\(time\) && !failed\.has\(time\)\);[\s\S]*?calculateTripodTrackPoint\(\{[\s\S]*?date: new Date\(timestamp\)/);
+  assert.match(app, /const hasForegroundAnchor = foreground\.candidates\.some[\s\S]*?const timestamp = ordered\.find\(\(time\) =>\s*\(!hasForegroundAnchor \|\| time !== foreground\.timestamp\) && isMissing\(time\)\)[\s\S]*?calculateTripodTrackPoint\(\{[\s\S]*?date: new Date\(timestamp\)/);
+  assert.doesNotMatch(app, /resolved\.set\(foreground\.timestamp/);
   assert.match(app, /12_000, "隣接時刻の候補点が応答しませんでした", pointController\.signal\);[\s\S]*?if \(pointController\.signal\.aborted \|\| controller\.signal\.aborted\) continue;\s*resolved\.set\(timestamp, candidate\)/);
   assert.match(app, /Math\.abs\(timestamp - foreground\.timestamp\) <= 2 \* 60_000[\s\S]*?update\(\)/);
   assert.match(app, /if \(remaining\) retry = true;\s*else completed\[id\] = true;/);

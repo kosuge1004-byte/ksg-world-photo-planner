@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { Math as CesiumMath } from "cesium";
+import { EntityCollection, Math as CesiumMath } from "cesium";
+import { readFile } from "node:fs/promises";
 
 import { buildDisplayedExactTripodTrack } from "../../src/cesium/tripodCandidateArcDisplay.ts";
+import { clearTripodCandidateEntities, updateTripodCandidateEntities } from "../../src/cesium/tripodCandidateEntities.ts";
 import { buildExactTripodTrackArc, prioritizedExactTripodTrackTimes } from "../../src/cesium/tripodCandidateExactTrack.ts";
 import { riseSetArcIsolatedPoints, riseSetArcSegments } from "../../src/cesium/tripodCandidateRiseSetArc.ts";
 import {
@@ -90,6 +92,56 @@ test("display uses the foreground coordinate, preserves real gaps and excludes c
   const rendered = buildDisplayedExactTripodTrack(arcTimeline, stored, results, foreground, timeAt(0));
   assert.deepEqual(segmentTimes(rendered), []);
   assert.deepEqual(riseSetArcIsolatedPoints(rendered)[0], { ...foreground, timestampMilliseconds: timeAt(0) });
+});
+
+test("a tripod-only tap retains the exact segments and existing 3D ground line while the foreground refreshes", () => {
+  const arcTimeline = timeline([0, 2, 4].map((time) => sample(timeAt(time))));
+  const results = new Map([0, 2, 4].map((time) => [timeAt(time), candidate(1_000, 0.02 * time)]));
+  const stored = buildExactTripodTrackArc(arcTimeline, results);
+  const current = results.get(timeAt(2));
+  const afterTap = candidate(1_700, 0.04);
+  const before = buildDisplayedExactTripodTrack(arcTimeline, stored, results, current, timeAt(2));
+  const during = buildDisplayedExactTripodTrack(arcTimeline, stored, results, undefined, timeAt(2));
+  const after = buildDisplayedExactTripodTrack(arcTimeline, stored, results, afterTap, timeAt(2));
+  const geometry = (arc) => riseSetArcSegments(arc).map((segment) => segment.map((point) =>
+    [point.timestampMilliseconds, point.latitude, point.longitude, point.height]));
+  assert.deepEqual(geometry(during), geometry(before));
+  assert.deepEqual(geometry(after), geometry(before));
+  assert.deepEqual(riseSetArcIsolatedPoints(after), [{ ...afterTap, timestampMilliseconds: timeAt(2) }]);
+
+  const viewer = {
+    entities: new EntityCollection(),
+    isDestroyed: () => false,
+    scene: { requestRender() {} },
+  };
+  const line = () => viewer.entities.values.find((entity) => entity.polyline);
+  updateTripodCandidateEntities(viewer, [current], [before]);
+  const existingLine = line();
+  assert.ok(existingLine);
+  updateTripodCandidateEntities(viewer, [], [during]);
+  assert.equal(line(), existingLine);
+  updateTripodCandidateEntities(viewer, [afterTap], [after]);
+  assert.equal(line(), existingLine);
+  clearTripodCandidateEntities(viewer);
+  assert.equal(line(), undefined);
+});
+
+test("both map taps leave the track's observer, weather inputs and in-flight request identity independent of the tripod", async () => {
+  const app = await readFile(new URL("../../src/App.tsx", import.meta.url), "utf8");
+  const block = (start, end) => {
+    const result = app.slice(app.indexOf(start), app.indexOf(end));
+    assert.ok(result.length > 0, start);
+    return result;
+  };
+  const trackInputs = block("const resolveTripodCandidateRefractionWeather", "const terrainArcProjectContextKey");
+  const background = block("if (!terrainArcRequest || !terrainArcProjectContextKey || terrainArcTimelines.length", "const terrainArcSnapshot");
+  assert.match(trackInputs, /context = await resolve\(subjectPoint, controller.signal\)/);
+  assert.match(trackInputs, /refractionWeather: terrainArcRefractionWeather/);
+  assert.doesNotMatch(trackInputs, /\btripodPoint\b|\bpreviewRefractionWeather\b|initialDirectionObserver/);
+  assert.doesNotMatch(background, /\btripodPoint\b|\bpreviewRefractionWeather\b|initialDirectionObserver|resolved\.set\(foreground\.timestamp/);
+  assert.match(app, /onTap=\{\(coordinates\) => \{[^}]+void placeTripodFromMapTap\(coordinates\)/);
+  assert.match(app, /void placeTripodFromMapTapRef\.current\?\.\([\s\S]*?ScreenSpaceEventType\.LEFT_CLICK/);
+  assert.match(app, /anchors\?\.contextKey === terrainArcProjectContextKey && anchors\.timestamp === trackFocusTime/);
 });
 
 test("a missing sample, explicit no-solution, and an invalid horizon sample each break a track", () => {

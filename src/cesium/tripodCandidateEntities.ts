@@ -17,6 +17,7 @@ import {
 } from "./tripodCandidateRiseSetArc";
 
 const ENTITY_ID_PREFIX = "ksg-tripod-candidate";
+const candidateLineGeometry = new WeakMap<Entity, string>();
 const ISOLATED_POINT_COLOR = Color.fromCssColorString("#ff2a2a");
 
 const CANDIDATE_COLOR_BY_ID: Record<CelestialBodyId, string> = {
@@ -51,7 +52,11 @@ export function updateTripodCandidateEntities(
 ): void {
   if (viewer.isDestroyed()) return;
 
-  clearTripodCandidateEntities(viewer);
+  for (const entity of viewer.entities.values.slice()) {
+    if (entity.id.startsWith(`${ENTITY_ID_PREFIX}:`) && !candidateLineGeometry.has(entity)) {
+      viewer.entities.remove(entity);
+    }
+  }
   const exactArcs = candidateRiseSetArcs.filter((arc) => arc.kind === "terrain");
   const isolatedArcPoints = exactArcs.flatMap(riseSetArcIsolatedPoints);
   const isolatedArcPointKeys = new Set(isolatedArcPoints.map(tripodCandidatePositionKey));
@@ -111,6 +116,7 @@ export function updateTripodCandidateEntities(
 
   // 2026-10-08: 線は区間ごとに描く。標高を加味した線は、交点が尾根をまたいで別の斜面へ
   // 移る箇所で途切れる（1本につなぐと実在しない直線ができる）。
+  const visibleLineIds = new Set<string>();
   for (const arc of exactArcs) for (const [segmentIndex, segment] of riseSetArcSegments(arc).entries()) {
     const positions = segment.flatMap((candidate) =>
       Number.isFinite(candidate.longitude) && Number.isFinite(candidate.latitude)
@@ -118,8 +124,16 @@ export function updateTripodCandidateEntities(
         : []
     );
     if (positions.length < 4) continue;
-    viewer.entities.add(new Entity({
-      id: `${ENTITY_ID_PREFIX}:${arc.id}-rise-set-arc-${segmentIndex}`,
+    const id = `${ENTITY_ID_PREFIX}:${arc.id}-rise-set-arc-${segmentIndex}`;
+    visibleLineIds.add(id);
+    const width = viewer.scene.globe?.show === true ? 1.25 : 2.5;
+    const geometry = `${width}:${positions.join(",")}`;
+    const existing = viewer.entities.getById(id);
+    // 三脚点だけが変わっても同じ地表線を張り直さず、Cesiumの再生成待ちを避ける。
+    if (existing && candidateLineGeometry.get(existing) === geometry) continue;
+    if (existing) viewer.entities.remove(existing);
+    const entity = viewer.entities.add(new Entity({
+      id,
       name: `${arc.points[0]?.label ?? arc.id}の出から入までの三脚候補線`,
       polyline: {
         // 2026-10-05修正: Google Photorealistic 3D（globe無し）では、線を
@@ -136,10 +150,14 @@ export function updateTripodCandidateEntities(
         // 2026-10-06: Google Photorealistic 3D（globe無し）では、0.625pxの
         // 貼り付け線が建物や樹木の細かい凹凸で途切れてほとんど見えなかったため、
         // その表示のときだけ太くする。地形(globe)表示の太さは従来どおり。
-        width: viewer.scene.globe?.show === true ? 1.25 : 2.5,
+        width,
         material: new ColorMaterialProperty(ISOLATED_POINT_COLOR.withAlpha(0.98)),
       },
     }));
+    candidateLineGeometry.set(entity, geometry);
+  }
+  for (const entity of viewer.entities.values.slice()) {
+    if (candidateLineGeometry.has(entity) && !visibleLineIds.has(entity.id)) viewer.entities.remove(entity);
   }
 
   viewer.scene.requestRender();
